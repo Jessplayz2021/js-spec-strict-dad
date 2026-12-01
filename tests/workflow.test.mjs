@@ -118,7 +118,7 @@ test('permissions: nothing by default, and every job says what it needs', () => 
   const text = read('.github/workflows/strict-dad.yml');
   assert.match(text, /^permissions: \{\}$/m);
   const js = jobs(text);
-  assert.deepEqual(Object.keys(js).sort(), ['report', 'security', 'skipped', 'start', 'tests']);
+  assert.deepEqual(Object.keys(js).sort(), ['attest', 'report', 'security', 'skipped', 'start', 'tests']);
   for (const [name, lines] of Object.entries(js)) assert.ok(lines.some((l) => /^ {4}permissions:/.test(l)), `${name} has no permissions block`);
 });
 
@@ -129,8 +129,18 @@ test('only jobs that never check out or run PR code can write statuses', () => {
     const writes = /statuses:\s*write/.test(body);
     const touchesPr = /actions\/checkout|^\s*run: npm /m.test(body);
     assert.ok(!(writes && touchesPr), `${name} both writes statuses and touches PR code`);
-    assert.doesNotMatch(body, /contents:\s*write|pull-requests:\s*write|issues:\s*write|id-token|actions:\s*write/, name);
+    assert.doesNotMatch(body, /contents:\s*write|pull-requests:\s*write|issues:\s*write|actions:\s*write/, name);
+    // Only Attest may ask for an OIDC token, and it never checks out or runs anything from the PR.
+    if (name !== 'attest') assert.doesNotMatch(body, /id-token/, name);
   }
+  const attest = js.attest.join('\n');
+  assert.match(attest, /name: Attest/);
+  assert.match(attest, /needs: \[tests, security\]/);
+  assert.match(attest, /needs\.tests\.result == 'success' && needs\.security\.result == 'success'/);
+  assert.match(attest, /id-token: write/);
+  assert.match(attest, /audience=strict-dad-attest/);
+  assert.match(attest, /name: strict-dad-attestation/);
+  assert.doesNotMatch(attest, /actions\/checkout|npm |statuses/);
   assert.match(js.tests.join('\n'), /run: npm test/);
   assert.match(js.tests.join('\n'), /actions\/checkout/);
   assert.match(js.start.join('\n'), /statuses: write/);
@@ -171,7 +181,10 @@ test('self-change never fails the Security job (V3-1): the report job only notes
 test('caller template: calls @main, minimal permissions, never cancels runs', () => {
   const text = read('templates/caller.yml');
   assert.match(text, /uses: Jessplayz2021\/js-spec-strict-dad\/\.github\/workflows\/strict-dad\.yml@main/);
-  assert.match(text, /permissions:\n {2}contents: read\n {2}statuses: write\n\n/);
+  assert.match(text, /permissions:\n {2}contents: read\n {2}statuses: write\n {2}id-token: write\n\n/);
+  // No inputs that could change what Tests or Security do.
+  assert.doesNotMatch(read('.github/workflows/strict-dad.yml'), /inputs\./);
+  assert.doesNotMatch(text, /^\s+with:/m);
   assert.doesNotMatch(text, /^\s*(?:concurrency|cancel-in-progress):/m, 'no cancelled runs: every run must pass');
   assert.doesNotMatch(read('.github/workflows/self-test.yml'), /^\s*(?:concurrency|cancel-in-progress):/m);
   assert.match(text, /^ {2}pull_request:$/m);

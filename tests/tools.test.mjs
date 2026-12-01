@@ -23,7 +23,8 @@ test('install-caller: only JS Spec repos, prints by default, writes only into a 
   assert.equal(path.relative(dir, r.wrote).replace(/\\/g, '/'), '.github/workflows/strict-dad.yml');
   assert.throws(() => install(parseArgs(['js-spec-tune', '--write', dir]), { git, log: () => {} }), /checkout of Jessplayz2021\/js-spec-hub, not/);
   assert.equal(remoteRepo('git@github.com:Jessplayz2021/js-spec-hub.git'), 'Jessplayz2021/js-spec-hub');
-  assert.match(callerYaml({ windows: true }), /tests-runs-on: windows-latest/);
+  assert.throws(() => parseArgs(['js-spec-hub', '--windows']), /Unknown option/, 'the pipeline takes no inputs');
+  assert.doesNotMatch(callerYaml(), /with:/);
   assert.throws(() => callerYaml({ ref: '../x' }), /Bad ref/);
 });
 

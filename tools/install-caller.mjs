@@ -5,8 +5,8 @@
 //   node tools/install-caller.mjs js-spec-hub --write "C:\path\to\local\js-spec-hub"
 //       writes it into that local checkout (which must be a git checkout of that repo), so you
 //       can commit it on a branch and open the PR yourself
-//   options: --windows   run the tests job on windows-latest (Windows minutes count double)
-//            --ref <ref> call the pipeline at another ref of js-spec-strict-dad (default main)
+//   options: --ref <ref> call the pipeline at another ref of js-spec-strict-dad (default main)
+//   The pipeline takes no inputs, so a caller can't change what Tests or Security do.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,11 +19,10 @@ const REPO_NAME = /^(?:js-spec-[A-Za-z0-9._-]+|JSspec-portfolio)$/;
 const REF = /^[A-Za-z0-9._/-]{1,100}$/;
 export const CALLER_PATH = '.github/workflows/strict-dad.yml';
 
-export function callerYaml({ windows = false, ref = 'main' } = {}) {
+export function callerYaml({ ref = 'main' } = {}) {
   if (!REF.test(ref) || ref.includes('..')) throw new Error(`Bad ref "${ref}".`);
   let text = fs.readFileSync(path.join(ROOT, 'templates', 'caller.yml'), 'utf8');
   text = text.replace('/.github/workflows/strict-dad.yml@main', `/.github/workflows/strict-dad.yml@${ref}`);
-  if (windows) text = `${text.trimEnd()}\n    with:\n      tests-runs-on: windows-latest\n`;
   return text;
 }
 
@@ -34,11 +33,10 @@ export function remoteRepo(url) {
 }
 
 export function parseArgs(argv) {
-  const opts = { repo: null, write: null, windows: false, ref: 'main' };
+  const opts = { repo: null, write: null, ref: 'main' };
   for (let k = 0; k < argv.length; k += 1) {
     const a = argv[k];
-    if (a === '--write') { opts.write = argv[k + 1]; k += 1; } else if (a === '--ref') { opts.ref = argv[k + 1]; k += 1; } else if (a === '--windows') opts.windows = true;
-    else if (!a.startsWith('--') && !opts.repo) opts.repo = a;
+    if (a === '--write') { opts.write = argv[k + 1]; k += 1; } else if (a === '--ref') { opts.ref = argv[k + 1]; k += 1; }    else if (!a.startsWith('--') && !opts.repo) opts.repo = a;
     else throw new Error(`Unknown option ${a}`);
   }
   if (!opts.repo) throw new Error('Name the repo, for example: node tools/install-caller.mjs js-spec-hub');

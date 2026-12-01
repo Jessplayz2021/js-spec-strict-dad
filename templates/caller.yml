@@ -14,6 +14,7 @@ on:
 permissions:
   contents: read
   statuses: write
+  id-token: write
 
 # No concurrency/cancel-in-progress on purpose: Strict Dad requires EVERY run for a commit to
 # pass, so a cancelled run would block the review until someone re-runs it.
