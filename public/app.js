@@ -67,13 +67,25 @@ function render(s) {
     // Retry only makes sense after an error: a signed pass or fail is final (the server refuses).
     const retry = r.state === 'error' ? el('button', { type: 'button', class: 'small-btn', text: 'Retry' }) : '';
     if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base }); refresh(); });
+    // Clearing a signed result (so the commit is reviewed again) needs a one-time token from the server.
+    const clear = r.verdict && r.base ? el('button', { type: 'button', class: 'small-btn', text: 'Clear' }) : '';
+    if (clear) {
+      clear.addEventListener('click', async () => {
+        if (!window.confirm(`Forget Strict Dad's signed ${r.state} for ${r.repo} #${r.number} at ${short(r.sha)} and review it again? This is logged.`)) return;
+        clear.disabled = true;
+        const ids = { repo: r.repo, pr: r.number, head: r.sha, base: r.base };
+        const t = await fetch('/api/ledger/token', { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(ids) });
+        if (t.ok) await post('/api/ledger/clear', { ...ids, token: (await t.json()).token });
+        refresh();
+      });
+    }
     body.append(el('tr', {},
       el('td', {}, prLink(r.repo, r.number)),
       el('td', { class: 'mono', text: short(r.sha) }),
       el('td', {}, result),
       el('td', { text: counts }),
       el('td', { text: ago(r.at) }),
-      el('td', {}, link, ' ', retry)));
+      el('td', {}, link, ' ', retry, ' ', clear)));
   }
   const p = s.lastPoll;
   $('#poll-line').textContent = p ? (p.error ? `Last check ${ago(p.at)}: ${p.error}` : `Last check ${ago(p.at)}: ${p.repos} repos, ${p.prs} open PRs. Checks every ${s.pollSeconds}s.`) : 'Not checked GitHub yet.';

@@ -167,10 +167,11 @@ test('the report job says "changes its own checks" for .github/ and test-script 
   assert.match(text, /self-change: \$\{\{ steps\.check\.outputs\.self-change \}\}/);
 });
 
-test('caller template: calls @main, minimal permissions, cancels stale runs', () => {
+test('caller template: calls @main, minimal permissions, never cancels runs', () => {
   const text = read('templates/caller.yml');
   assert.match(text, /uses: Jessplayz2021\/js-spec-strict-dad\/\.github\/workflows\/strict-dad\.yml@main/);
   assert.match(text, /permissions:\n {2}contents: read\n {2}statuses: write\n\n/);
-  assert.match(text, /cancel-in-progress: true/);
+  assert.doesNotMatch(text, /^\s*(?:concurrency|cancel-in-progress):/m, 'no cancelled runs: every run must pass');
+  assert.doesNotMatch(read('.github/workflows/self-test.yml'), /^\s*(?:concurrency|cancel-in-progress):/m);
   assert.match(text, /^ {2}pull_request:$/m);
 });

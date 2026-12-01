@@ -140,7 +140,10 @@ export function createAuth({ readToken = () => readGhToken(), fetchImpl = global
 
 // ---------- HTTP ----------
 
+export const CLEAR_TOKEN_MS = 120_000;
+
 export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false }) {
+  const clearTokens = new Map(); // one-time ledger-clear tokens: token -> { key, exp }
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://local');
@@ -214,11 +217,25 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base });
       return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one (a signed result is final: clear it from the ledger first).' });
     }
-    // Jess, on this PC: forget a signed result so the commit is reviewed again. Audited.
-    if (route === 'ledger/clear') {
+    // Jess, on this PC: forget a signed result so the commit is reviewed again. Two steps: the
+    // status page asks for a one-time token (only a same-origin browser request gets one), then
+    // sends it back with the clear within two minutes. Audited by the ledger.
+    if (route === 'ledger/token' || route === 'ledger/clear') {
       const b = await readJson(req);
       if (!ledger || typeof b.repo !== 'string' || !Number.isSafeInteger(b.pr) || typeof b.head !== 'string' || !/^[0-9a-f]{40}$/.test(b.head) || typeof b.base !== 'string') return send(res, 400, { error: 'Bad request.' });
-      const ok = ledger.clear(ledgerKey(`Jessplayz2021/${b.repo.replace(/^Jessplayz2021\//i, '')}`, b.pr, b.head, b.base), { who: 'local page' });
+      const lk = ledgerKey(`Jessplayz2021/${b.repo.replace(/^Jessplayz2021\//i, '')}`, b.pr, b.head, b.base);
+      if (route === 'ledger/token') {
+        if (req.headers['sec-fetch-site'] !== 'same-origin') return send(res, 403, { error: 'Clear tokens are only given to the Strict Dad page itself.' });
+        if (!ledger.has(lk)) return send(res, 404, { error: 'Nothing in the ledger for that.' });
+        const token = crypto.randomBytes(16).toString('hex');
+        for (const [tk, v] of clearTokens) if (v.exp < Date.now()) clearTokens.delete(tk);
+        clearTokens.set(token, { key: lk, exp: Date.now() + CLEAR_TOKEN_MS });
+        return send(res, 200, { token, expiresInSeconds: CLEAR_TOKEN_MS / 1000 });
+      }
+      const t = typeof b.token === 'string' ? clearTokens.get(b.token) : null;
+      if (t) clearTokens.delete(b.token);
+      if (!t || t.key !== lk || t.exp < Date.now()) return send(res, 403, { error: 'Missing, used, expired or mismatched confirmation token. Use the Clear button on the Strict Dad page.' });
+      const ok = ledger.clear(lk, { who: 'local page' });
       return send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Nothing in the ledger for that.' });
     }
     return send(res, 404, { error: 'Not found.' });

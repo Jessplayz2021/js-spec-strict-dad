@@ -55,6 +55,39 @@ test('shell rules: any shell option, child_process in any form, createRequire, e
   assert.equal(scanJs("spawn('cmd.exe', ['/c', x]);").find((f) => f.rule === 'shell-binary').severity, 'warn');
 });
 
+test('NEW-3: a division the lexer could take for a regex can\'t hide code', () => {
+  for (const src of ['const v = {} / eval(x) / 1;', 'let n = x++ / eval(y) / 1;', 'const r = a.return / eval(z) / 1;', 'if (a) {} / el.innerHTML = 1 / 2;']) {
+    assert.ok(scanJs(src).some((f) => f.rule === 'eval' || f.rule === 'inner-html'), src);
+  }
+});
+
+test('NEW-6: more speed bumps (data: imports, computed imports, Function aliases, Worker eval, string timers, unsafe HTML sinks, getBuiltinModule)', () => {
+  const cases = [
+    ["await import('data:text/javascript,alert(1)');", 'dynamic-import'],
+    ["await import('./' + name);", 'dynamic-import'],
+    ['await import(mod);', 'dynamic-import'],
+    ['await import(`./${name}.mjs`);', 'dynamic-import'],
+    ['const F = Function;', 'new-function'],
+    ["Reflect.construct(Function, ['return 1']);", 'new-function'],
+    ['new Worker(src, { eval: true });', 'worker-eval'],
+    ["setTimeout('go()', 5);", 'string-timer'],
+    ["setInterval(code + '()', 5);", 'string-timer'],
+    ['el.setHTMLUnsafe(html);', 'inner-html'],
+    ['frame.srcdoc = html;', 'inner-html'],
+    ['range.createContextualFragment(html);', 'inner-html'],
+    ["el.setAttribute('onclick', js);", 'inner-html'],
+    ["const cp = process.getBuiltinModule('node:child_process');", 'child-process'],
+  ];
+  for (const [src, rule] of cases) {
+    const f = scanJs(src).find((x) => x.rule === rule);
+    assert.ok(f, `${src} -> ${rule}`);
+    assert.equal(f.severity, 'fail', src);
+  }
+  for (const ok of ["await import('./x.mjs');", 'await import(`./x.mjs`);', 'setTimeout(tick, 100);', 'setTimeout(() => go(), 5);', 'setTimeout(function () {}, 5);', "el.setAttribute('one-thing', x);"]) {
+    assert.deepEqual(scanJs(ok).filter((f) => f.severity === 'fail').map((f) => f.rule), [], ok);
+  }
+});
+
 test('real patterns: the hub comment "no innerHTML", RegExp.exec and reading innerHTML are fine', () => {
   assert.deepEqual(scanJs('// JS SPEC // HUB - browser app. No framework, no build step, no innerHTML: every bit of text\nconst x = 1;\n'), []);
   assert.deepEqual(scanJs("const m = /^([^:]+):(\\d+)$/.exec(String(headers?.host ?? '').toLowerCase());\nconst launch = LAUNCH_ROUTE.exec(url.pathname);"), []);
@@ -150,6 +183,9 @@ test('self-change: .github/, .npmrc, .gitattributes, deleted tests, reachable sc
   assert.deepEqual(run([{ path: 'public/.gitattributes' }]), ['gitattributes-change']);
   assert.deepEqual(run([{ path: 'tests/a.test.mjs', deleted: true }]), ['test-deleted']);
   assert.deepEqual(run([{ path: 'tests/a.test.mjs' }]), [], 'editing a test is normal');
+  assert.deepEqual(run([{ path: 'lib/a.mjs', from: 'tests/a.test.mjs' }]), ['test-deleted'], 'moved out of tests/');
+  assert.deepEqual(run([{ path: 'tests/a.mjs', from: 'tests/a.test.mjs' }]), ['test-deleted'], 'renamed to a name the runner skips');
+  assert.deepEqual(run([{ path: 'tests/b.test.mjs', from: 'tests/a.test.mjs' }]), [], 'renamed to another test name');
   assert.deepEqual(run([], pkg('node --test tests/'), pkg('exit 0')), ['test-script-change']);
   assert.deepEqual(run([], pkg('npm run unit', { unit: 'node --test' }), pkg('npm run unit', { unit: 'exit 0' })), ['test-script-change']);
   assert.deepEqual(run([], pkg('x', { pretest: 'a' }), pkg('x', { pretest: 'b' })), ['test-script-change']);
@@ -199,6 +235,19 @@ test('runChecks: a binary non-text file is still scanned for secrets, NULs strip
   const res = await run(r);
   assert.equal(check(res, 'readable').status, 'pass');
   assert.equal(check(res, 'secrets').findings[0].file, 'assets/blob.bin');
+});
+
+test('runChecks: a changed file imported by a changed JS file is scanned as JS, whatever its extension', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'public/app.js': "import './hidden.txt';\nconst a = 1;\n", 'public/hidden.txt': 'el.innerHTML = location.hash;\n' });
+  const res = await run(r);
+  assert.deepEqual(check(res, 'code').findings.map((f) => `${f.file}:${f.line}`), ['public/hidden.txt:1']);
+});
+
+test('runChecks: a test renamed out of tests/ is a self-change', async (t) => {
+  const body = "import test from 'node:test';\ntest('a', () => {});\n".repeat(5);
+  const r = makeRepo(t, { 'package.json': PKG, 'tests/a.test.mjs': body }, { 'tests/a.test.mjs': null, 'lib/a.mjs': body });
+  const res = await run(r);
+  assert.ok(check(res, 'self').findings.some((f) => f.rule === 'test-deleted'));
 });
 
 test('runChecks: a code file under public/ or lib/ named like a test is NOT exempt', async (t) => {

@@ -295,6 +295,8 @@ jobs:
           // build a Function from its own page code, so the code-pattern rules skip tests/. Nothing under
           // public/ or lib/ is ever exempt, whatever it's called. Secrets rules apply everywhere.
           export const isTestPath = (p) => /^tests\//.test(p);
+          // Names node --test picks up by default (and the family's *.test.mjs).
+          export const isTestFileName = (p) => /(?:^|\/)(?:test-[^/]*|[^/]*[._-]test(?:\.[cm]?[jt]s)?|[^/]*\.(?:test|spec)\.[cm]?[jt]sx?|test\.[cm]?[jt]s)$/i.test(p);
           export const isJsPath = (p) => JS_EXT.test(p);
 
           // ---------------------------------------------------------------- tiny JS lexer
@@ -306,14 +308,17 @@ jobs:
            * -> { text, problems } where `text` is the source with every comment and regex body (and, unless
            * keepStrings, every string and template text) replaced by spaces; offsets and newlines stay.
            * `problems` lists offsets where the lexer got confused (an unterminated regex literal), which
-           * the checker reports: confusing the lexer is a way to hide code.
+           * the checker reports: confusing the lexer is a way to hide code. `keepRegex` leaves regex bodies
+           * in place: the rules also run on that view, because guessing "regex or division?" wrong would
+           * otherwise blank real code (`{} / eval(x) / 1`). False positives there are accepted.
            */
-          export function lexJs(src, { keepStrings = false } = {}) {
+          export function lexJs(src, { keepStrings = false, keepRegex = false } = {}) {
             const out = src.split('');
             const problems = [];
             const n = src.length;
             const blank = (i) => { if (out[i] !== '\n' && out[i] !== '\r') out[i] = ' '; };
             const blankStr = (i) => { if (!keepStrings) blank(i); };
+            const blankRe = (i) => { if (!keepRegex) blank(i); };
             const stack = [{ depth: 0 }];
             let prevSig = '';
             let prevWord = '';
@@ -360,11 +365,11 @@ jobs:
                 let closed = false;
                 while (i < n && src[i] !== '\n') {
                   const r = src[i];
-                  if (r === '\\') { blank(i); i += 1; if (i < n && src[i] !== '\n') blank(i); i += 1; continue; }
+                  if (r === '\\') { blankRe(i); i += 1; if (i < n && src[i] !== '\n') blankRe(i); i += 1; continue; }
                   if (r === '[') inClass = true;
                   else if (r === ']') inClass = false;
                   else if (r === '/' && !inClass) { closed = true; break; }
-                  blank(i);
+                  blankRe(i);
                   i += 1;
                 }
                 if (!closed) problems.push(start);
@@ -373,6 +378,8 @@ jobs:
                 prevSig = ')'; prevWord = '';
                 continue;
               }
+              // Postfix x++ / x-- end a value: a / after them divides.
+              if ((c === '+' || c === '-') && d === c && /[\w$)\]]/.test(prevSig)) { i += 2; prevSig = ')'; prevWord = ''; continue; }
               if (c === '{') { frame.depth += 1; prevSig = c; prevWord = ''; i += 1; continue; }
               if (c === '}') {
                 if (frame.depth === 0 && frame.tpl) { stack.pop(); i += 1; readTemplate(); continue; }
@@ -383,7 +390,8 @@ jobs:
               if (/[A-Za-z_$0-9\\]/.test(c)) {
                 let j = i;
                 while (j < n && /[A-Za-z_$0-9\\]/.test(src[j])) j += 1;
-                prevWord = src.slice(i, j);
+                // `a.return / 2` is a property, not the keyword: a / after it divides.
+                prevWord = prevSig === '.' ? '' : src.slice(i, j);
                 prevSig = src[j - 1];
                 i = j;
                 continue;
@@ -446,7 +454,13 @@ jobs:
             { id: 'eval', on: 'strings', re: /\b(?:window|globalThis|self|global)\s*(?:\.\s*(?:eval|Function)\b|\[\s*(["'`])(?:eval|Function)\1\s*\])/g, msg: 'reaches eval/Function through the global object.' },
             { id: 'new-function', re: /(?<![.\w$])Function\s*\(/g, msg: 'builds code with Function()/new Function().' },
             { id: 'new-function', on: 'strings', re: /\.\s*constructor\s*\(|\[\s*(["'`])constructor\1\s*\]/g, msg: 'calls a .constructor (a way to reach Function).' },
-            { id: 'string-timer', re: /\b(?:setTimeout|setInterval)\s*\(\s*["'`]/g, msg: 'passes a string to setTimeout/setInterval (that is eval).' },
+            { id: 'new-function', re: /[=:,(]\s*Function\b(?!\s*\()|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:Function|eval)\b/g, msg: 'takes a reference to Function/eval (a way to build code).' },
+            { id: 'string-timer', on: 'strings', re: /\b(?:setTimeout|setInterval)\s*\(\s*(?:["'`]|[\w$.]+\s*\+)/g, msg: 'passes a string (or a concatenation) to setTimeout/setInterval (that is eval). Pass a function.' },
+            { id: 'dynamic-import', on: 'strings', re: /\bimport\s*\(\s*(["'`])\s*data:/g, msg: 'imports a data: URL (code hidden in a string).' },
+            { id: 'dynamic-import', re: /\bimport\s*\(\s*(?!(["'])\s*\1\s*[,)]|`[^`$]*`\s*[,)])/g, msg: 'imports a module whose name is computed. Use a plain string literal.' },
+            { id: 'worker-eval', re: /\bWorker\s*\([^)]*\beval\s*:/g, msg: 'starts a Worker from a code string (eval: true).' },
+            { id: 'inner-html', re: /\b(?:setHTMLUnsafe|parseHTMLUnsafe|createContextualFragment)\s*\(|\.\s*srcdoc\s*=(?!=)/g, msg: 'puts HTML into the page unescaped (setHTMLUnsafe/createContextualFragment/srcdoc).' },
+            { id: 'inner-html', on: 'strings', re: /\[\s*(["'`])srcdoc\1\s*\]\s*=(?!=)|\bsetAttribute\s*\(\s*(["'`])(?:srcdoc|on(?:click|dblclick|load|error|input|change|submit|focus|blur|key\w*|mouse\w*|pointer\w*|message))\2/gi, msg: 'sets srcdoc or an on* handler attribute.' },
             { id: 'vm-run', re: /\bvm\s*\.\s*(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\(|\bnew\s+vm\s*\.\s*Script\s*\(/g, msg: 'runs code through node:vm.' },
             { id: 'unicode-escape', re: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/g, msg: 'uses a \\u escape in code (outside a string): that only hides an identifier.' },
           ];
@@ -456,6 +470,7 @@ jobs:
             { id: 'shell-option', on: 'strings', re: /\[\s*(["'`])shell\1\s*\]\s*=(?!=)/g, msg: 'sets ["shell"] on an options object.' },
             { id: 'child-process', on: 'strings', re: /child_process/g, msg: 'uses child_process. Every command it runs needs a close look (execFile with an argument list, never a shell).' },
             { id: 'child-process', re: /\bcreateRequire\b/g, msg: 'uses createRequire (a way to load modules such as child_process without an import).' },
+            { id: 'child-process', re: /\bgetBuiltinModule\s*\(/g, msg: 'uses process.getBuiltinModule (a way to load child_process or vm without an import).' },
             { id: 'exec', re: /(?<![.\w$])(?:exec|execSync)\s*\(/g, msg: 'calls exec/execSync, which run a string through a shell.' },
             { id: 'shell-binary', on: 'strings', re: /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'`](?:cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|bash|sh)["'`]/gi, msg: 'starts a shell (cmd/powershell/bash) as a program. Make sure no untrusted text reaches its arguments.', severity: 'warn' },
           ];
@@ -482,7 +497,12 @@ jobs:
           export function scanJs(orig, { test = false } = {}) {
             if (test) return [];
             const code = lexJs(orig);
-            const withStrings = lexJs(orig, { keepStrings: true }).text;
+            // Each rule runs on two views: regex bodies blanked, and regex bodies kept (in case the lexer
+            // took a division for a regex and blanked real code).
+            const views = {
+              code: [code.text, lexJs(orig, { keepRegex: true }).text],
+              strings: [lexJs(orig, { keepStrings: true }).text, lexJs(orig, { keepStrings: true, keepRegex: true }).text],
+            };
             const starts = lineStarts(orig);
             const found = new Map();
             const push = (index, rule, message, severity = 'fail') => {
@@ -491,13 +511,24 @@ jobs:
               if (!found.has(k)) found.set(k, { line, rule, message, severity });
             };
             for (const r of [...CODE_RULES, ...SHELL_RULES]) {
-              const text = r.on === 'strings' ? withStrings : code.text;
-              for (const m of text.matchAll(r.re)) push(m.index, r.id, r.msg, r.severity);
+              for (const text of views[r.on === 'strings' ? 'strings' : 'code']) for (const m of text.matchAll(r.re)) push(m.index, r.id, r.msg, r.severity);
             }
             for (const p of code.problems) push(p, 'lexer', 'has a / the checker reads as an unterminated regex literal. Rewrite the line so it parses plainly (code that confuses the checker is treated as hiding something).');
             return [...found.values()].sort((a, b) => a.line - b.line);
           }
           export const isShellRule = (id) => SHELL_IDS.has(id);
+
+          /** Relative files a JS file imports or requires (`./x`, `../y.txt`), resolved against its own path. */
+          export function importTargets(file, orig) {
+            const text = lexJs(orig, { keepStrings: true }).text;
+            const dir = path.posix.dirname(file);
+            const out = new Set();
+            for (const m of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+|\bnew\s+Worker\s*\(\s*)(["'`])(\.{1,2}\/[^"'`\n]+)\1/g)) {
+              const p = path.posix.normalize(path.posix.join(dir, m[2]));
+              if (!p.startsWith('../')) out.add(p);
+            }
+            return out;
+          }
 
           /** Secret findings for one text file: [{ line, rule, message, severity }]. Never echoes the secret. */
           export function scanSecrets(text) {
@@ -655,6 +686,8 @@ jobs:
                 if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
               }
               if (c.deleted && isTestPath(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
+              // Moving a test out of tests/, or renaming it so the test runner no longer picks it up, is a deletion too.
+              if (c.from && isTestPath(c.from) && (!isTestPath(c.path) || (isTestFileName(c.from) && !isTestFileName(c.path)))) add(c.from, 'test-deleted', `moves a test out of the test suite (to ${c.path})`);
             }
             const get = (pkg, k) => (pkg && pkg.scripts && typeof pkg.scripts[k] === 'string' ? pkg.scripts[k] : null);
             const names = new Set([...reachableScripts(basePkg), ...reachableScripts(headPkg)]);
@@ -799,6 +832,15 @@ jobs:
             const live = changes.filter((c) => !c.deleted).slice(0, MAX_FILES);
             const changedPaths = new Set(changes.map((c) => c.path));
             const counts = (c, line) => c.added === 'all' || c.added.has(line);
+            const imported = new Set(); // relative files that a changed JS file imports or requires
+            const scannedAsJs = new Set();
+            const scanAsJs = (c, text) => {
+              scannedAsJs.add(c.path);
+              for (const f of scanJs(text, { test: isTestPath(c.path) })) {
+                if (!counts(c, f.line)) continue;
+                add(isShellRule(f.rule) ? 'shell' : 'code', { file: c.path, ...f });
+              }
+            };
             const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-dad-sh-'));
             try {
               for (const c of live) {
@@ -819,10 +861,8 @@ jobs:
                 for (const f of scanSecrets(text)) if (counts(c, f.line)) add('secrets', { file: c.path, ...f });
                 if (/(?:^|\/)\.npmrc$/.test(c.path) && /_authToken\s*=\s*(?!\$\{)\S/.test(text)) add('secrets', { file: c.path, line: 0, rule: 'npmrc-token', message: '.npmrc holds an auth token.', severity: 'fail' });
                 if (isJsPath(c.path)) {
-                  for (const f of scanJs(text, { test: isTestPath(c.path) })) {
-                    if (!counts(c, f.line)) continue;
-                    add(isShellRule(f.rule) ? 'shell' : 'code', { file: c.path, ...f });
-                  }
+                  scanAsJs(c, text);
+                  for (const t of importTargets(c.path, text)) imported.add(t);
                 }
                 if (SH_EXT.test(c.path) || SH_SHEBANG.test(text.slice(0, 200))) {
                   const copy = path.join(tmp, `${crypto.randomUUID()}${SH_EXT.test(c.path) ? path.extname(c.path) : '.sh'}`);
@@ -836,11 +876,22 @@ jobs:
                   }
                 }
               }
+              // A changed file that a changed JS file imports is JavaScript, whatever its name (./x.txt).
+              for (let round = 0; round < 5; round += 1) {
+                const next = live.filter((c) => imported.has(c.path) && !scannedAsJs.has(c.path));
+                if (!next.length) break;
+                for (const c of next) {
+                  const b = blob(c.path);
+                  if (b.problem) { scannedAsJs.add(c.path); add('readable', { file: c.path, line: 0, rule: `unreadable-${b.problem}`, message: 'is imported as code but could not be read as text.', severity: 'fail' }); continue; }
+                  scanAsJs(c, b.text);
+                  for (const t of importTargets(c.path, b.text)) imported.add(t);
+                }
+              }
             } finally {
               fs.rmSync(tmp, { recursive: true, force: true });
             }
 
-            const parse = (t) => { try { return t === null ? null : JSON.parse(t); } catch { return null; } };
+            const parse =(t) => { try { return t === null ? null : JSON.parse(t); } catch { return null; } };
             const headPkg = files.has('package.json') ? parse(read('package.json')) : null;
             const basePkg = all || !mergeBase ? null : parse(read('package.json', mergeBase));
             for (const f of dependencyFindings(all ? headPkg : basePkg, headPkg)) add('dependencies', f);

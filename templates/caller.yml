@@ -15,10 +15,8 @@ permissions:
   contents: read
   statuses: write
 
-# One run per pull request at a time; a new push cancels the old run.
-concurrency:
-  group: strict-dad-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+# No concurrency/cancel-in-progress on purpose: Strict Dad requires EVERY run for a commit to
+# pass, so a cancelled run would block the review until someone re-runs it.
 
 jobs:
   strict-dad:

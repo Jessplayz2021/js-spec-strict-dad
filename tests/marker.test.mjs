@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath } from '../lib/marker.mjs';
 import { Ledger, ledgerKey } from '../lib/ledger.mjs';
@@ -104,6 +105,41 @@ test('ledger: records, refuses a pass after a fail, clear is audited, corrupt fi
   assert.equal(audit[0].previous[0].result, 'fail');
   fs.writeFileSync(file, '{oops');
   assert.throws(() => new Ledger(file), /refusing to start/);
+});
+
+test('ledger: a damaged shape refuses to load (no silently forgotten fails)', (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'ledger.json');
+  const k = ledgerKey('Jessplayz2021/js-spec-hub', 12, H, 'main');
+  const good = { result: 'fail', verdict: 'fail', ci: 'pass', wf: WF, basesha: BS };
+  const bad = [
+    { entries: null }, { entries: [] }, { entries: { [k]: { result: 'fail' } } }, { entries: { [k]: [] } },
+    { entries: { [k]: [{ ...good, result: 'pass' }] } }, { entries: { [k]: [{ ...good, verdict: 'maybe' }] } },
+    { entries: { [k]: [{ ...good, wf: 'x' }] } }, { entries: { 'not-a-key': [good] } }, { entries: { [k]: [{ ...good, posted: 'yes' }] } },
+  ];
+  for (const data of bad) {
+    fs.writeFileSync(file, JSON.stringify(data));
+    assert.throws(() => new Ledger(file), /refusing to start/, JSON.stringify(data).slice(0, 60));
+  }
+  fs.writeFileSync(file, '{"entries":{');
+  assert.throws(() => new Ledger(file), /refusing to start/);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { [k]: [good] } }));
+  assert.equal(new Ledger(file).hasFail(k), true);
+});
+
+test('ledger: Windows file locks are retried; a ledger that can\'t be saved is broken and the record is undone', () => {
+  let fails = 2;
+  const flaky = { ...fs, mkdirSync: () => {}, writeFileSync: () => {}, renameSync: () => { if (fails > 0) { fails -= 1; throw Object.assign(new Error('busy'), { code: 'EPERM' }); } } };
+  const l = new Ledger(path.join(os.tmpdir(), 'x', 'ledger.json'), { fsImpl: flaky, retryDelays: [1, 1, 1] });
+  const k = ledgerKey('Jessplayz2021/js-spec-hub', 1, H, 'main');
+  l.record(k, { verdict: 'pass', ci: 'pass', wf: WF, basesha: BS });
+  assert.equal(l.has(k), true, 'saved after two retries');
+  const locked = { ...flaky, renameSync: () => { throw Object.assign(new Error('locked'), { code: 'EPERM' }); } };
+  const l2 = new Ledger(path.join(os.tmpdir(), 'y', 'ledger.json'), { fsImpl: locked, retryDelays: [1, 1] });
+  assert.throws(() => l2.record(k, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS }), /Couldn't save the ledger/);
+  assert.equal(l2.has(k), false, 'nothing half-recorded');
+  assert.ok(l2.broken);
+  assert.throws(() => l2.record(k, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS }), /restart Strict Dad/);
 });
 
 test('key: created once (64 hex chars), restricted, then reused', async (t) => {

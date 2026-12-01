@@ -4,8 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createGitHub } from '../lib/github.mjs';
-import { createReviewer, isAgentPr, inspectionProblems } from '../lib/reviewer.mjs';
+import { createReviewer, isAgentPr, inspectionProblems, fitBody } from '../lib/reviewer.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
 import { Ledger, ledgerKey } from '../lib/ledger.mjs';
@@ -37,17 +40,29 @@ const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletion
  * A fake GitHub. `prs`: repo -> [pr]; `prView(repo, n, callNo)` can override GET /pulls/n;
  * `runs`: head -> [run] (default one good run); `files`, `diffs`: head -> value; `pkgs`: ref -> text|null.
  */
-function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200 } = {}) {
+function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null } = {}) {
   const written = { statuses: [], reviews: [] };
   const views = {};
   const find = (repo, n) => (repos[repo] ?? []).find((p) => p.number === n);
+  // PRs whose head is H: the ones in `repos`, plus `sharers[H]` (other PR numbers, e.g. a closed rigged one).
+  const withHead = (repo, h) => [...(repos[repo] ?? []).filter((p) => p.head.sha === h).map((p) => ({ number: p.number, head: { sha: h } })), ...(sharers[h] ?? []).map((n) => ({ number: n, head: { sha: h } }))];
   const routes = [
     ['GET', /^\/user\/repos/, () => ({ json: Object.keys(repos).map((name) => ({ name, owner: { login: ME }, archived: false })) })],
     ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/commits\/main$/, () => ({ json: { sha: WF } })],
+    ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/compare\/[0-9a-f]{40}\.\.\.main$/, () => ({ json: { status: olderMain ? 'ahead' : 'diverged' } })],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/commits\/([0-9a-f]{40})\/pulls/, (c, m) => ({ json: withHead(m[1], m[2]) })],
+    ['GET', /^\/search\/issues\?q=([^&]+)/, (c, m) => {
+      const q = decodeURIComponent(m[1]);
+      const [, repo, h] = /repo:Jessplayz2021\/(\S+) is:pr ([0-9a-f]{40})/.exec(q);
+      const items = withHead(repo, h).map((p) => ({ number: p.number }));
+      return { json: { total_count: items.length, incomplete_results: false, items } };
+    }],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\?state=open/, (c, m) => ({ json: repos[m[1]] ?? [] })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\/(\d+)$/, (c, m) => {
       const k = `${m[1]}#${m[2]}`;
       views[k] = (views[k] ?? 0) + 1;
+      const sharer = Object.entries(sharers).find(([, ns]) => ns.includes(Number(m[2])));
+      if (sharer) return { json: { number: Number(m[2]), state: 'closed', head: { sha: sharer[0] } } };
       const p = prView ? prView(m[1], Number(m[2]), views[k]) : find(m[1], Number(m[2]));
       return p ? { json: p } : { status: 404 };
     }],
@@ -57,14 +72,19 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
       return { json: { files: files[m[3]] ?? [FILE] } };
     }],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\?head_sha=([0-9a-f]{40})/, (c, m) => ({ json: { workflow_runs: runs[m[2]] ?? [run(m[2])] } })],
-    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\/\d+\/jobs/, () => ({ json: { jobs } })],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\/(\d+)\/jobs/, (c, m) => ({ json: { jobs: jobsBy[m[2]] ?? jobs } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/contents\/package\.json\?ref=([0-9a-f]{40})$/, (c, m) => {
       if (contentsStatus !== 200) return { status: contentsStatus };
       const t = Object.hasOwn(pkgs, m[2]) ? pkgs[m[2]] : PKG;
       return t === null ? { status: 404 } : { text: t, headers: { 'content-type': 'text/plain' } };
     }],
     ['POST', /^\/repos\/Jessplayz2021\/([^/]+)\/statuses\/([0-9a-f]{40})$/, (c) => { written.statuses.push(c); return { status: 201, json: {} }; }],
-    ['POST', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\/(\d+)\/reviews$/, (c, m) => { written.reviews.push(c); return { json: { html_url: `https://github.com/${ME}/${m[1]}/pull/${m[2]}#pullrequestreview-${written.reviews.length}` } }; }],
+    ['POST', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\/(\d+)\/reviews$/, (c, m) => {
+      written.reviews.push(c);
+      const r = reviewPost?.(written.reviews.length);
+      if (r) return r;
+      return { json: { html_url: `https://github.com/${ME}/${m[1]}/pull/${m[2]}#pullrequestreview-${written.reviews.length}` } };
+    }],
   ];
   const { fetchImpl, calls } = fakeFetch(routes);
   return { gh: createGitHub({ token: FAKE_TOKEN, fetchImpl }), calls, written };
@@ -256,18 +276,127 @@ test('fail closed: CI failed, untrusted pipeline or missing jobs -> signed ci=fa
   }
 });
 
-test('fail closed: a workflow-runs API error during the review is ci=fail (not pass)', async (t) => {
+// ---------- NEW-1: the reviewer's probe P1b, end to end ----------
+
+test('P1b: another PR shares the head (rigged base, newest fake-green run) -> signed ci=fail, never a pass', async (t) => {
+  const legit = run(SHA('a'), { id: 1, conclusion: 'failure', created_at: '2026-12-01T10:00:00Z' });
+  const evil = run(SHA('a'), { id: 2, created_at: '2026-12-01T10:05:00Z' });
+  const jobsBy = { 1: [JOBS[0], { ...JOBS[1], conclusion: 'failure' }], 2: [{ name: 'strict-dad', status: 'completed', conclusion: 'skipped' }, ...JOBS] };
+  for (const sharers of [{ [SHA('a')]: [6] }, {}]) {
+    const ctx = setup(t, { w: world({ runs: { [SHA('a')]: [legit, evil] }, jobsBy, sharers }) });
+    await once(ctx);
+    const v = verifyMarker(lastReview(ctx.w), KEY, expectFor());
+    assert.equal(v.ok, true);
+    assert.equal(v.ci, 'fail');
+    assert.equal(ctx.runs.length, 0, 'no AI run for a commit whose CI can\'t be trusted');
+    assert.equal(ctx.ledger.final(K()).result, 'fail');
+    assert.match(lastReview(ctx.w), sharers[SHA('a')] ? /another PR shares this commit \(#6\)/ : /every run must pass/);
+  }
+});
+
+// ---------- NEW-5: temporary conditions are not verdicts ----------
+
+test('temporary: CI still running, GitHub errors, an older Strict Dad, package.json unreadable -> pending, nothing signed, retried later', async (t) => {
+  let clock = Date.parse('2026-12-01T10:00:00Z');
+  const variants = [
+    ['running', { runs: { [SHA('a')]: [run(SHA('a')), run(SHA('a'), { id: 99, status: 'in_progress', conclusion: null })] } }, /still going/],
+    ['older main', { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: SHA('9') }] })] }, olderMain: true }, /older Strict Dad/],
+    ['contents 500', { contentsStatus: 500 }, /couldn't read package\.json/],
+    ['cancelled', { runs: { [SHA('a')]: [run(SHA('a'), { conclusion: 'cancelled' })] } }, /cancelled/],
+  ];
+  for (const [label, opts, re] of variants) {
+    const w = world(opts);
+    const ctx = setup(t, { w, now: () => clock });
+    ctx.reviewer.pause();
+    await ctx.reviewer.poll();
+    // (a run "in progress" is only seen once the review starts: queue it as if the gate saw it completed)
+    if (!ctx.reviewer.snapshot().queue.length) assert.ok(ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' }), label);
+    ctx.reviewer.resume();
+    await settle(ctx.reviewer);
+    assert.equal(w.written.reviews.length, 0, label);
+    assert.equal(ctx.ledger.has(K()), false, label);
+    assert.equal(ctx.runs.length, 0, label);
+    const last = w.written.statuses.at(-1).body;
+    assert.equal(last.state, 'pending', label);
+    assert.match(last.description, re, label);
+    assert.equal(ctx.reviewer.snapshot().recent[0].state, 'waiting', label);
+    // Not looked at again for a while; afterwards it is.
+    await ctx.reviewer.poll();
+    assert.equal(ctx.reviewer.snapshot().queue.length, 0, `${label}: backs off`);
+  }
+});
+
+test('temporary: a GitHub API error while checking CI is not a verdict', async (t) => {
   const w = world();
   const ctx = setup(t, { w });
   ctx.reviewer.pause();
-  await ctx.reviewer.poll(); // queued while the API was fine
+  await ctx.reviewer.poll();
   const original = w.gh.getAll;
   w.gh.getAll = async (p, o) => { if (p.includes('/actions/runs')) throw new Error('GitHub answered 503'); return original(p, o); };
   ctx.reviewer.resume();
   await settle(ctx.reviewer);
-  const v = verifyMarker(lastReview(w), KEY, expectFor());
-  assert.equal(v.ci, 'fail');
-  assert.match(lastReview(w), /couldn't verify CI/);
+  assert.equal(w.written.reviews.length, 0);
+  assert.equal(ctx.ledger.has(K()), false);
+  assert.match(w.written.statuses.at(-1).body.description, /couldn't read the workflow runs/);
+});
+
+test('retry respects the CI gate: no run yet (younger than missingCiMinutes) is never signed', async (t) => {
+  const w = world({ runs: { [SHA('a')]: [] } });
+  const ctx = setup(t, { w, config: { missingCiMinutes: 20 } });
+  ctx.reviewer.pause();
+  assert.ok(ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' }));
+  ctx.reviewer.resume();
+  await settle(ctx.reviewer);
+  assert.equal(w.written.reviews.length, 0);
+  assert.equal(ctx.ledger.has(K()), false);
+  assert.match(w.written.statuses.at(-1).body.description, /no Strict Dad workflow run/);
+});
+
+// ---------- NEW-2: record before posting ----------
+
+test('the verdict is in the ledger before the comment is posted; a failed post is re-sent, never re-reviewed', async (t) => {
+  const w = world({ reviewPost: (n) => (n === 1 ? { status: 502 } : null) });
+  const ctx = setup(t, { w, run: verdictRun({ verdict: 'FAIL', findings: [{ severity: 'high', file: 'lib/a.mjs', line: 1, title: 'bad' }] }) });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  assert.equal(ctx.ledger.final(K()).result, 'fail', 'recorded although the post failed');
+  assert.equal(ctx.ledger.needsPost(K()), true);
+  assert.equal(w.written.statuses.at(-1).body.state, 'error');
+  const firstBody = w.written.reviews[0].body.body;
+  // Next poll: the same signed comment again, no new AI run, no new verdict.
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1, 'never re-reviewed');
+  assert.equal(w.written.reviews.length, 2);
+  assert.equal(w.written.reviews[1].body.body, firstBody, 'exactly the same signed body');
+  assert.equal(ctx.ledger.needsPost(K()), false);
+  assert.equal(ctx.ledger.final(K()).body, null, 'the stored body is dropped once posted');
+  assert.equal(w.written.statuses.at(-1).body.state, 'failure');
+  await once(ctx);
+  assert.equal(w.written.reviews.length, 2, 'nothing more');
+});
+
+test('an oversized review is cut to fit, with the signed marker whole and last', async (t) => {
+  const big = { verdict: 'FAIL', summary: 'x', findings: Array.from({ length: 40 }, (_, i) => ({ severity: 'high', file: 'lib/a.mjs', line: i + 1, title: 't'.repeat(160), detail: '<'.repeat(1500) })) };
+  const ctx = setup(t, { run: verdictRun(big) });
+  await once(ctx);
+  const body = lastReview(ctx.w);
+  assert.ok(body.length <= 60_000, String(body.length));
+  assert.match(body, /Cut to fit/);
+  assert.equal(verifyMarker(body, KEY, expectFor()).verdict, 'fail');
+  assert.equal(ctx.ledger.final(K()).result, 'fail');
+  assert.equal(fitBody('short', '<!-- m -->'), 'short\n\n<!-- m -->');
+});
+
+test('a ledger that can\'t be saved stops reviews: nothing is posted, nothing more runs', async (t) => {
+  const bad = { ...fs, renameSync: () => { throw Object.assign(new Error('locked'), { code: 'EPERM' }); }, writeFileSync: () => {}, mkdirSync: () => {} };
+  const ledger = new Ledger(path.join(os.tmpdir(), 'never-written', 'ledger.json'), { fsImpl: bad, retryDelays: [1, 1] });
+  const w = world({ repos: { 'js-spec-hub': [pr({ number: 5 }), pr({ number: 6, sha: SHA('6') })] } });
+  const ctx = setup(t, { w, ledger });
+  await once(ctx);
+  assert.equal(w.written.reviews.length, 0, 'never posted a verdict that isn\'t recorded');
+  assert.ok(ledger.broken);
+  assert.equal(ctx.runs.length, 1, 'the second PR is not reviewed');
+  assert.ok(ctx.reviewer.snapshot().ledgerBroken);
 });
 
 // ---------- self-change ----------
@@ -294,11 +423,18 @@ test('self-change: .github/, .npmrc, .gitattributes, a deleted test or a test-sc
   }
 });
 
-test('fail closed: package.json unreadable for the self-change check -> ci=fail', async (t) => {
-  const ctx = setup(t, { w: world({ contentsStatus: 500 }) });
+test('fail closed: package.json that isn\'t valid JSON can\'t be checked for test-script changes -> signed ci=fail', async (t) => {
+  const ctx = setup(t, { w: world({ pkgs: { [SHA('a')]: '{not json' } }) });
   await once(ctx);
   assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).ci, 'fail');
-  assert.match(lastReview(ctx.w), /couldn't read package\.json/);
+  assert.match(lastReview(ctx.w), /isn't valid JSON/);
+});
+
+test('self-change: a test moved out of tests/ (renamed) counts as deleted', async (t) => {
+  const ctx = setup(t, { w: world({ files: { [SHA('a')]: [{ ...FILE, filename: 'lib/old-test.mjs', previous_filename: 'tests/a.test.mjs', status: 'renamed' }] } }) });
+  await once(ctx);
+  assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).ci, 'fail');
+  assert.match(lastReview(ctx.w), /moves a test out of the test suite/);
 });
 
 // ---------- fail closed: the CLI ----------

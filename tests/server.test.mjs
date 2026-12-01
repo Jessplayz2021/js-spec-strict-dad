@@ -124,13 +124,25 @@ test('/api/verify with no key loaded says so (valid:false)', async (t) => {
   assert.deepEqual((await post(port, req('x'))).json, { valid: false, reason: 'no-key' });
 });
 
-test('/api/ledger/clear: local, header, audited by the ledger', async (t) => {
+test('/api/ledger/clear: needs the header AND a one-time token that only the page (same-origin) gets', async (t) => {
   const ledger = new Ledger(null);
   ledger.record(LK, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS });
   const { port } = await serve(t, { ledger });
-  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', body: { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' } })).status, 403);
-  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' } })).status, 200);
+  const ids = { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' };
+  const hdr = { 'X-Strict-Dad': '1' };
+  const page = { ...hdr, 'Sec-Fetch-Site': 'same-origin' };
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', body: ids })).status, 403, 'no header');
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: ids })).status, 403, 'header alone is not enough');
+  assert.equal((await request(port, '/api/ledger/token', { method: 'POST', headers: hdr, body: ids })).status, 403, 'a token only for the page itself');
+  assert.equal((await request(port, '/api/ledger/token', { method: 'POST', headers: { ...page, 'Sec-Fetch-Site': 'cross-site' }, body: ids })).status, 403);
+  const tok = (await request(port, '/api/ledger/token', { method: 'POST', headers: page, body: ids })).json.token;
+  assert.match(tok, /^[0-9a-f]{32}$/);
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: { ...ids, pr: 5, token: tok } })).status, 403, 'a token is bound to one entry (and is used up)');
+  assert.equal(ledger.has(LK), true);
+  const tok2 = (await request(port, '/api/ledger/token', { method: 'POST', headers: page, body: ids })).json.token;
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: { ...ids, token: tok2 } })).status, 200);
   assert.equal(ledger.has(LK), false);
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: { ...ids, token: tok2 } })).status, 403, 'one-time');
 });
 
 test('actions are refused over the tailnet (remote), even with the header', async (t) => {
