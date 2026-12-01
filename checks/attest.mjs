@@ -147,8 +147,17 @@ function publicKeyFrom(jwk) {
 
 const toMs = (v) => (typeof v === 'number' ? v : Date.parse(v ?? ''));
 
-/** Is `ref` (job_workflow_ref) exactly the pipeline at some ref? owner/repo case-insensitive, path exact, no `..`. */
-export function isPipelineRef(ref) {
+/** A plain "owner/repo" GitHub name (no `..`, no extra slashes). */
+const REPO_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+export const isRepoName = (s) => typeof s === 'string' && REPO_NAME.test(s) && !s.includes('..');
+
+/**
+ * Is `ref` (job_workflow_ref) exactly the pipeline at some ref? owner/repo case-insensitive, path
+ * exact, no `..`. `pipelineRepo` defaults to Jessplayz2021/js-spec-strict-dad (IDM may pass a
+ * renamed one, only after Jess confirms the rename on the PC). A malformed name never matches.
+ */
+export function isPipelineRef(ref, pipelineRepo = PIPELINE_REPO) {
+  if (!isRepoName(pipelineRepo)) return false;
   if (typeof ref !== 'string' || ref.length > 400 || /\s/.test(ref) || ref.includes('..')) return false;
   const at = ref.indexOf('@');
   if (at === -1 || ref.indexOf('@', at + 1) !== -1) return false;
@@ -158,15 +167,17 @@ export function isPipelineRef(ref) {
   if (parts.length < 3) return false;
   const repo = `${parts[0]}/${parts[1]}`.toLowerCase();
   const rest = parts.slice(2).join('/');
-  return repo === PIPELINE_REPO && rest === PIPELINE_PATH && after.length > 0;
+  return repo === pipelineRepo.toLowerCase() && rest === PIPELINE_PATH && after.length > 0;
 }
 
 /**
  * Verifies an attestation JWT. `expect` = { repo, pr, baseRef, headRef, runId, trusted: Set<sha>,
- * runCreatedAt?, runUpdatedAt? }. Never throws.
+ * runCreatedAt?, runUpdatedAt? }. `pipelineRepo` = the repo whose strict-dad.yml must have made
+ * the token (default Jessplayz2021/js-spec-strict-dad). Never throws.
  */
-export async function verifyAttestation(token, { jwks, now = Date.now(), expect } = {}) {
+export async function verifyAttestation(token, { jwks, now = Date.now(), expect, pipelineRepo = PIPELINE_REPO } = {}) {
   try {
+    if (!isRepoName(pipelineRepo)) return fail('bad pipeline repository name');
     if (!jwks || typeof jwks.getKey !== 'function') return fail('no JWKS');
     if (!expect || !(expect.trusted instanceof Set)) return fail('no expectations');
     let d;
@@ -196,7 +207,7 @@ export async function verifyAttestation(token, { jwks, now = Date.now(), expect 
     const updated = toMs(expect.runUpdatedAt);
     if (Number.isFinite(created) && iat < created - SKEW_MS) return fail('iat before the run started');
     if (Number.isFinite(updated) && iat > updated + 10 * 60_000) return fail('iat after the run ended');
-    if (!isPipelineRef(c.job_workflow_ref)) return fail('job_workflow_ref is not the Strict Dad pipeline');
+    if (!isPipelineRef(c.job_workflow_ref, pipelineRepo)) return fail('job_workflow_ref is not the Strict Dad pipeline');
     if (typeof c.job_workflow_sha !== 'string' || !SHA.test(c.job_workflow_sha)) return fail('no job_workflow_sha');
     const refAfter = c.job_workflow_ref.slice(c.job_workflow_ref.indexOf('@') + 1).toLowerCase();
     if (SHA.test(refAfter) && refAfter !== c.job_workflow_sha) return fail('job_workflow_ref and job_workflow_sha disagree');

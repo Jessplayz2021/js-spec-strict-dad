@@ -30,7 +30,7 @@ tools/embed.mjs                    copies checks/*.mjs into the workflow after y
 START-STRICT-DAD.bat               double-click to start the reviewer
 ```
 
-**For IDM:** the self-change rules (`selfChangeFindings`, `reachableScripts`, `scriptFiles`, `isTestPath`, `isTestRelated`, `isTestFileName`, `SELF_CHECK_MESSAGE`) live in `checks/security.mjs`. That file is canonical and self-contained: it imports only Node built-ins, never the rest of Strict Dad. It has to stay a single file because it is embedded into the workflow. Vendor it from a tagged commit. The same goes for **`checks/attest.mjs`** (`verifyAttestation`, `bindMergeCommit`, `createJwksCache`, `readZipEntry`): one file, Node built-ins only, so IDM checks the attestation exactly the way the reviewer does.
+**For IDM:** the self-change rules (`selfChangeFindings`, `reachableScripts`, `scriptFiles`, `isTestPath`, `isTestRelated`, `isTestFileName`, `SELF_CHECK_MESSAGE`) live in `checks/security.mjs`. That file is canonical and self-contained: it imports only Node built-ins, never the rest of Strict Dad. It has to stay a single file because it is embedded into the workflow. Vendor it from a tagged commit. The same goes for **`checks/attest.mjs`** (`verifyAttestation`, `bindMergeCommit`, `createJwksCache`, `readZipEntry`, `isAttestingPipeline`): one file, Node built-ins only, so IDM checks the attestation exactly the way the reviewer does. `verifyAttestation(jwt, { ..., pipelineRepo })` takes the pipeline repository as an option (default `Jessplayz2021/js-spec-strict-dad`; owner/repo case-insensitive, path exact, no `..`); IDM passes another name only after Jess confirms a rename on the PC.
 
 ## The checks
 

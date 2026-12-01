@@ -277,3 +277,26 @@ test('round 5 (C6): isAttestingPipeline tells a v4 pipeline from an older one', 
   assert.equal(isAttestingPipeline(['jobs:', '  tests:', '    name: Tests', ''].join(String.fromCharCode(10))), false);
   assert.equal(isAttestingPipeline(null), false);
 });
+
+test('round 5 (IDM): the pipeline repo is an option; default Jessplayz2021/js-spec-strict-dad, exact path, any-case owner/repo, no ..', async () => {
+  const RENAMED = 'Jessplayz2021/js-spec-pipeline';
+  const renamedRef = 'jessplayz2021/JS-SPEC-PIPELINE/.github/workflows/strict-dad.yml@refs/heads/main';
+  // Default: the original name only.
+  assert.equal((await verify(sign(claims()))).ok, true);
+  assert.equal((await verify(sign(claims({ job_workflow_ref: renamedRef })))).reason, 'job_workflow_ref is not the Strict Dad pipeline');
+  // Explicit: the renamed repo only (case-insensitive), the old name no longer counts.
+  const v = (tok, pipelineRepo) => verifyAttestation(tok, { jwks: jwks(), now: NOW, expect, pipelineRepo });
+  assert.equal((await v(sign(claims({ job_workflow_ref: renamedRef })), RENAMED)).ok, true);
+  assert.equal((await v(sign(claims()), RENAMED)).reason, 'job_workflow_ref is not the Strict Dad pipeline');
+  assert.equal((await v(sign(claims()), 'Jessplayz2021/js-spec-strict-dad')).ok, true, 'explicit default');
+  // Same exact-path and no-.. rules for a renamed repo.
+  assert.equal((await v(sign(claims({ job_workflow_ref: 'Jessplayz2021/js-spec-pipeline/.github/workflows/Strict-Dad.yml@x' })), RENAMED)).ok, false);
+  assert.equal((await v(sign(claims({ job_workflow_ref: 'Jessplayz2021/js-spec-pipeline/.github/workflows/../workflows/strict-dad.yml@x' })), RENAMED)).ok, false);
+  // A malformed name is refused outright.
+  for (const bad of ['', 'js-spec-pipeline', 'a/b/c', 'Jessplayz2021/..', 'Jessplayz2021/x y', 5, null]) {
+    assert.equal((await v(sign(claims()), bad)).reason, 'bad pipeline repository name', String(bad));
+    assert.equal(isPipelineRef('Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@x', bad), false, String(bad));
+  }
+  assert.equal(isPipelineRef(renamedRef, RENAMED), true);
+  assert.equal(isPipelineRef(renamedRef), false);
+});
