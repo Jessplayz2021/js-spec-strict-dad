@@ -1,0 +1,16 @@
+name: Probe upload re-run (throwaway)
+on:
+  pull_request:
+permissions: {}
+jobs:
+  up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "attempt $GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/a.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-artifact
+          path: ${{ runner.temp }}/a.txt
+          if-no-files-found: error
+          retention-days: 1
