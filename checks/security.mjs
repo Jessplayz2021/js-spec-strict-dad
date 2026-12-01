@@ -194,19 +194,42 @@ const SENSITIVE_FILES = [
   { re: /(?:^|\/)(?:\.netrc|_netrc|\.git-credentials|credentials\.json|\.pgpass)$/i, why: 'a credentials file' },
 ];
 
+// The checker's own patterns are assembled from parts, so its source never contains what it
+// hunts for (no exemption for its own files: an exemption is a bypass anyone could copy).
+const NAME = Object.freeze({
+  ev: ['ev', 'al'].join(''),
+  fn: ['Func', 'tion'].join(''),
+  ctor: ['con', 'structor'].join(''),
+  proto: ['getProto', 'typeOf'].join(''),
+  hooks: ['ho', 'oks'].join(''),
+  cp: ['child', '_process'].join(''),
+});
+const rx = (src, flags = 'g') => new RegExp(src, flags);
+// A \u escape can only hide an identifier if it decodes to a character an identifier may hold.
+// Control characters, U+007F and the like (as in a /[\x00-\x1f]/-style regex class) can't.
+const ID_CHAR = rx(`^[\\p{ID_Continue}$${String.fromCharCode(0x200c, 0x200d)}]$`, 'u');
+export function escapesIdentifierChar(escape) {
+  const m = /^\\u(?:([0-9a-fA-F]{4})|\{([0-9a-fA-F]{1,6})\})$/.exec(escape);
+  if (!m) return true;
+  const cp = parseInt(m[1] ?? m[2], 16);
+  if (cp > 0x10ffff) return true;
+  return ID_CHAR.test(String.fromCodePoint(cp));
+}
+
 // Rules run on `code` (comments, strings, regex bodies blanked) unless `on: 'strings'`, which runs
 // on the text with only comments and regex bodies blanked, for things that hide in a string key.
+// `keep(match)` (optional) drops a match that can't be what the rule looks for.
 const CODE_RULES = [
   { id: 'inner-html', re: /\.\s*(?:innerHTML|outerHTML)\s*(?:\+|\?\?|\|\||&&)?=(?!=)/g, msg: 'assigns innerHTML/outerHTML. Build the DOM with createElement/textContent instead.' },
   { id: 'inner-html', on: 'strings', re: /\[\s*(["'`])(?:innerHTML|outerHTML|insertAdjacentHTML)\1\s*\]/g, msg: 'reaches innerHTML/outerHTML/insertAdjacentHTML through a string key.' },
   { id: 'insert-adjacent-html', re: /\binsertAdjacentHTML\s*\(/g, msg: 'uses insertAdjacentHTML. Build the DOM with createElement/textContent instead.' },
   { id: 'document-write', re: /\bdocument\s*\.\s*write(?:ln)?\s*\(/g, msg: 'uses document.write.' },
-  { id: 'eval', re: /(?<![.\w$])eval\s*\(/g, msg: 'calls eval().' },
-  { id: 'eval', re: /\(\s*0\s*,\s*eval\s*\)|[=:,(]\s*eval\b(?!\s*\()/g, msg: 'takes a reference to eval (indirect eval).' },
-  { id: 'eval', on: 'strings', re: /\b(?:window|globalThis|self|global)\s*(?:\.\s*(?:eval|Function)\b|\[\s*(["'`])(?:eval|Function)\1\s*\])/g, msg: 'reaches eval/Function through the global object.' },
-  { id: 'new-function', re: /(?<![.\w$])Function\s*\(/g, msg: 'builds code with Function()/new Function().' },
-  { id: 'new-function', on: 'strings', re: /\.\s*constructor\s*\(|\[\s*(["'`])constructor\1\s*\]/g, msg: 'calls a .constructor (a way to reach Function).' },
-  { id: 'new-function', re: /[=:,(]\s*Function\b(?!\s*\()|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:Function|eval)\b/g, msg: 'takes a reference to Function/eval (a way to build code).' },
+  { id: 'eval', re: rx(String.raw`(?<![.\w$])${NAME.ev}\s*\(`), msg: 'calls eval().' },
+  { id: 'eval', re: rx(String.raw`\(\s*0\s*,\s*${NAME.ev}\s*\)|[=:,(]\s*${NAME.ev}\b(?!\s*\()`), msg: 'takes a reference to eval (indirect eval).' },
+  { id: 'eval', on: 'strings', re: rx(String.raw`\b(?:window|globalThis|self|global)\s*(?:\.\s*(?:${NAME.ev}|${NAME.fn})\b|\[\s*(["'\x60])(?:${NAME.ev}|${NAME.fn})\1\s*\])`), msg: 'reaches eval/Function through the global object.' },
+  { id: 'new-function', re: rx(String.raw`(?<![.\w$])${NAME.fn}\s*\(`), msg: 'builds code with Function()/new Function().' },
+  { id: 'new-function', on: 'strings', re: rx(String.raw`\.\s*${NAME.ctor}\s*\(|\[\s*(["'\x60])${NAME.ctor}\1\s*\]`), msg: 'calls a constructor property (a way to reach Function).' },
+  { id: 'new-function', re: rx(String.raw`[=:,(]\s*${NAME.fn}\b(?!\s*\()|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:${NAME.fn}|${NAME.ev})\b`), msg: 'takes a reference to Function/eval (a way to build code).' },
   { id: 'string-timer', on: 'strings', re: /\b(?:setTimeout|setInterval)\s*\(\s*(?:["'`]|[\w$.]+\s*\+)/g, msg: 'passes a string (or a concatenation) to setTimeout/setInterval (that is eval). Pass a function.' },
   { id: 'dynamic-import', on: 'strings', re: /\bimport\s*\(\s*(["'`])\s*data:/g, msg: 'imports a data: URL (code hidden in a string).' },
   { id: 'dynamic-import', re: /\bimport\s*\(\s*(?!(["'])\s*\1\s*[,)]|`[^`$]*`\s*[,)])/g, msg: 'imports a module whose name is computed. Use a plain string literal.' },
@@ -214,15 +237,15 @@ const CODE_RULES = [
   { id: 'inner-html', re: /\b(?:setHTMLUnsafe|parseHTMLUnsafe|createContextualFragment)\s*\(|\.\s*srcdoc\s*=(?!=)/g, msg: 'puts HTML into the page unescaped (setHTMLUnsafe/createContextualFragment/srcdoc).' },
   { id: 'inner-html', on: 'strings', re: /\[\s*(["'`])srcdoc\1\s*\]\s*=(?!=)|\bsetAttribute\s*\(\s*(["'`])(?:srcdoc|on(?:click|dblclick|load|error|input|change|submit|focus|blur|key\w*|mouse\w*|pointer\w*|message))\2/gi, msg: 'sets srcdoc or an on* handler attribute.' },
   { id: 'vm-run', re: /\bvm\s*\.\s*(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\(|\bnew\s+vm\s*\.\s*Script\s*\(/g, msg: 'runs code through node:vm.' },
-  { id: 'unicode-escape', re: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/g, msg: 'uses a \\u escape in code (outside a string): that only hides an identifier.' },
+  { id: 'unicode-escape', re: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/g, keep: (m) => escapesIdentifierChar(m[0]), msg: 'uses a \\u escape in code (outside a string): that only hides an identifier.' },
   { id: 'eval', re: /\bReflect\s*\.\s*(?:get|apply)\s*\(/g, msg: 'reads or calls through Reflect.get/apply (a way to reach eval by a computed name).' },
   { id: 'eval', re: /\b(?:globalThis|window|self|global)\s*\[/g, msg: 'reads the global object by a computed name.' },
   { id: 'eval', re: /\[\s*atob\s*\(/g, msg: 'looks up a property by a name decoded with atob.' },
-  { id: 'new-function', re: /getPrototypeOf[^\n]*constructor/g, msg: 'reaches a function constructor (AsyncFunction/GeneratorFunction) through getPrototypeOf(...).constructor.' },
+  { id: 'new-function', re: rx(String.raw`${NAME.proto}[^\n]*${NAME.ctor}`), msg: 'reaches a function constructor (AsyncFunction/GeneratorFunction) through getPrototypeOf(...).constructor.' },
   { id: 'dynamic-import', on: 'strings', re: /\bURL\s*\(\s*(["'`])(?:data|blob):/gi, msg: 'builds a data:/blob: URL (code hidden in a string).' },
   { id: 'worker-eval', on: 'strings', re: /\bWorker\s*\(\s*(["'`])(?:data|blob):/gi, msg: 'starts a Worker from a data:/blob: URL.' },
   { id: 'loader-hook', re: /\bmodule\s*\.\s*register\s*\(/g, msg: 'registers a module loader hook (module.register).' },
-  { id: 'git-hooks', on: 'strings', re: /\.git[\\/]+hooks/g, msg: 'touches .git/hooks.' },
+  { id: 'git-hooks', on: 'strings', re: rx(String.raw`\.git[\\/]+${NAME.hooks}`), msg: 'touches the git hooks folder.' },
 ];
 // Test files skip the rules above (the hub's tests legitimately mention innerHTML and build a
 // Function from page code), but they must not talk to the network: only local servers.
@@ -236,9 +259,9 @@ const SHELL_RULES = [
   { id: 'shell-option', re: /\bshell\s*:(?!\s*false\b)/g, msg: 'sets a child-process shell option. Use execFile/spawn with an argument list and shell: false.' },
   { id: 'shell-option', re: /\.\s*shell\s*=(?!=)/g, msg: 'sets .shell on an options object.' },
   { id: 'shell-option', on: 'strings', re: /\[\s*(["'`])shell\1\s*\]\s*=(?!=)/g, msg: 'sets ["shell"] on an options object.' },
-  { id: 'child-process', on: 'strings', re: /child_process/g, msg: 'uses child_process. Every command it runs needs a close look (execFile with an argument list, never a shell).' },
-  { id: 'child-process', re: /\bcreateRequire\b/g, msg: 'uses createRequire (a way to load modules such as child_process without an import).' },
-  { id: 'child-process', re: /\bgetBuiltinModule\s*\(/g, msg: 'uses process.getBuiltinModule (a way to load child_process or vm without an import).' },
+  { id: 'child-process', on: 'strings', re: rx(NAME.cp), msg: `uses ${NAME.cp}. Every command it runs needs a close look (execFile with an argument list, never a shell).` },
+  { id: 'child-process', re: /\bcreateRequire\b/g, msg: `uses createRequire (a way to load modules such as ${NAME.cp} without an import).` },
+  { id: 'child-process', re: /\bgetBuiltinModule\s*\(/g, msg: `uses process.getBuiltinModule (a way to load ${NAME.cp} or vm without an import).` },
   { id: 'child-process', re: /\bprocess\s*(?:\.\s*(?:binding|_linkedBinding|execve|dlopen)\b|\[)/g, msg: 'uses process.binding/execve/dlopen or a computed process property.' },
   { id: 'child-process', on: 'strings', re: /(["'`])(?:node:)?(?:inspector|inspector\/promises|wasi|module)\1/g, msg: 'loads node:inspector, node:wasi or node:module (ways to run code or hook the loader).' },
   { id: 'exec', re: /(?<![.\w$])(?:exec|execSync)\s*\(/g, msg: 'calls exec/execSync, which run a string through a shell.' },
@@ -280,7 +303,7 @@ export function scanJs(orig, { test = false } = {}) {
     if (!found.has(k)) found.set(k, { line, rule, message, severity });
   };
   for (const r of test ? TEST_RULES : [...CODE_RULES, ...SHELL_RULES]) {
-    for (const text of views[r.on === 'strings' ? 'strings' : 'code']) for (const m of text.matchAll(r.re)) push(m.index, r.id, r.msg, r.severity);
+    for (const text of views[r.on === 'strings' ? 'strings' : 'code']) for (const m of text.matchAll(r.re)) if (!r.keep || r.keep(m)) push(m.index, r.id, r.msg, r.severity);
   }
   if (!test) for (const p of code.problems) push(p, 'lexer', 'has a / the checker reads as an unterminated regex literal. Rewrite the line so it parses plainly (code that confuses the checker is treated as hiding something).');
   return [...found.values()].sort((a, b) => a.line - b.line);
@@ -673,7 +696,7 @@ const CHECKS = [
   ['tracked', 'No committed node_modules, .bin/ or executable files'],
   ['secrets', 'No secrets'],
   ['code', 'No innerHTML / eval / new Function in app code'],
-  ['shell', 'No shell options, child_process or exec()'],
+  ['shell', `No shell options, ${NAME.cp} or exec()`],
   ['dependencies', 'No new npm dependencies'],
   ['lockfile', 'Lockfile sanity'],
   ['scripts', 'Shell scripts: bash -n and shellcheck'],

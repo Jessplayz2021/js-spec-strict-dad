@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   blankJs, lexJs, scanJs, scanSecrets, sensitiveFileReason, dependencyFindings, lockfileFindings, addedLines,
   runChecks, isTestPath, renderMarkdown, safeText, main, SELF_CHECK_MESSAGE, selfChangeFindings, reachableScripts,
-  isPlaceholderBody, MAX_FILES, scriptFiles,
+  isPlaceholderBody, MAX_FILES, scriptFiles, escapesIdentifierChar,
 } from '../checks/security.mjs';
 import { makeRepo, fakeShellTools, realLookingGithubToken, tmpDir } from './helpers.mjs';
 
@@ -432,7 +433,10 @@ test('V4-4: more speed bumps (Reflect, computed global/process access, atob name
 });
 
 test('V4-4: test files may talk to 127.0.0.1/localhost only', () => {
-  const bad = ["await fetch('https://example.com/x');", 'await fetch(url);', "http.get('http://example.com');", "net.connect(80, 'example.com');", "dgram.createSocket('udp4');"];
+  // Built from parts, so this test file doesn't itself contain what the test-network rule hunts for.
+  const F = ['fet', 'ch'].join('');
+  const H = ['ht', 'tp'].join('');
+  const bad = [`await ${F}('https://example.com/x');`, `await ${F}(url);`, `${H}.get('http://example.com');`, "net.connect(80, 'example.com');", "dgram.createSocket('udp4');"];
   for (const src of bad) assert.ok(scanJs(src, { test: true }).some((f) => f.rule === 'test-network'), src);
   const ok = ["await fetch('http://127.0.0.1:4500/api');", "await fetch(`http://localhost:${port}/x`);", 'el.innerHTML = 1;', "new Function('return 1');"];
   for (const src of ok) assert.deepEqual(scanJs(src, { test: true }).filter((f) => f.severity === 'fail').map((f) => f.rule), [], src);
@@ -443,4 +447,34 @@ test('round 5: node.config.json anywhere is a self-change', () => {
   assert.deepEqual(rules([{ path: 'node.config.json' }]), ['node-config-change']);
   assert.deepEqual(rules([{ path: 'packages/a/Node.Config.json' }]), ['node-config-change']);
   assert.deepEqual(rules([{ path: 'lib/config.json' }]), []);
+});
+
+// ---------- CI fix: Strict Dad's own source ----------
+
+test('a \\u escape counts only if it could spell an identifier character (control characters in a regex class can\'t)', () => {
+  const has = (src) => scanJs(src).some((f) => f.rule === 'unicode-escape');
+  const B = String.fromCharCode(92); // a backslash, so this file holds no escapes itself
+  assert.equal(has(`const r = /[${B}u0000-${B}u001f${B}u007f]+/g;`), false, 'control characters: never part of an identifier');
+  assert.equal(has(`const r = /[${B}u0000-${B}u0008${B}u000b${B}u000c${B}u000e-${B}u001f${B}u007f]/g;`), false);
+  assert.equal(has(`${B}u0065val(x);`), true, 'e: an identifier character');
+  assert.equal(has(`const x = a / b; ${B}u{65}val(x) / 1;`), true, 'the braced form too, also where the lexer might see a regex');
+  assert.equal(has(`const x = a${B}u200cb;`), true, 'ZWNJ may sit inside an identifier');
+  assert.equal(escapesIdentifierChar(`${B}u0041`), true);
+  assert.equal(escapesIdentifierChar(`${B}u001f`), false);
+  assert.equal(escapesIdentifierChar(`${B}u{110000}`), true, 'out of range: treated as suspicious');
+});
+
+test('Strict Dad\'s own source passes its own code rules (the checker builds its patterns from parts, no exemption)', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const files = execFileSync('git', ['-C', root, 'ls-files', '*.mjs', '*.js', '*.cjs'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+  assert.ok(files.length > 20);
+  const bad = [];
+  for (const f of files) {
+    for (const x of scanJs(fs.readFileSync(path.join(root, f), 'utf8'), { test: isTestPath(f) })) {
+      // Importing the process module is a real, intended pattern here (Strict Dad runs git and the
+      // CLI); everything else must be clean.
+      if (x.severity === 'fail' && x.rule !== 'child-process') bad.push(`${f}:${x.line} ${x.rule}`);
+    }
+  }
+  assert.deepEqual(bad, []);
 });

@@ -136,6 +136,8 @@ const verdictRun = (verdict) => async ({ prompt }) => {
   return { code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, total_cost_usd: 0.01, num_turns: 2 }), timedOut: false };
 };
 const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
+/** The fake checkout folder: an absolute path on every OS (a C:/ path is not absolute on Linux). */
+const FAKE_CHECKOUT = path.join(os.tmpdir(), 'strict-dad-fake-checkout');
 
 function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined } = {}) {
   const cfg = normalizeConfig(config);
@@ -148,7 +150,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
     deps: {
       gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
-      checkout: async (opts) => { checkouts.push(opts); return { dir: 'C:/tmp/co', removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
+      checkout: async (opts) => { checkouts.push(opts); return { dir: FAKE_CHECKOUT, removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
     },
   });
@@ -905,9 +907,9 @@ test('final 6: the CLI runs in an empty temp folder, gets the checkout with --ad
   const ctx = setup(t, { run: runImpl });
   await once(ctx);
   assert.ok(seen, 'the CLI ran');
-  assert.notEqual(seen.cwd, 'C:/tmp/co');
+  assert.notEqual(seen.cwd, FAKE_CHECKOUT);
   assert.deepEqual(seen.entries, [], 'its working folder is empty');
   assert.equal(fs.existsSync(seen.cwd), false, 'and removed afterwards');
-  assert.equal(seen.args[seen.args.indexOf('--add-dir') + 1], 'C:/tmp/co');
-  assert.match(ctx.runs[0].prompt, /checkout of that commit is in this folder .*C:\/tmp\/co/);
+  assert.equal(seen.args[seen.args.indexOf('--add-dir') + 1], FAKE_CHECKOUT);
+  assert.ok(ctx.runs[0].prompt.includes(`checkout of that commit is in this folder (use absolute paths under it): ${FAKE_CHECKOUT}`));
 });
