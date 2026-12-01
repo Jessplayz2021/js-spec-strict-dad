@@ -7,7 +7,7 @@
   "maxDiffKB": 300,
   "timeoutMinutes": 15,
   "missingCiMinutes": 20,
-  "trustedWorkflowShas": [],
+  "trustedPipelineFile": "",
   "reviewDrafts": false,
   "claudePath": "",
   "model": "",

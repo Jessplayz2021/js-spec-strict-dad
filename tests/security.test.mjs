@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import {
   blankJs, lexJs, scanJs, scanSecrets, sensitiveFileReason, dependencyFindings, lockfileFindings, addedLines,
   runChecks, isTestPath, renderMarkdown, safeText, main, SELF_CHECK_MESSAGE, selfChangeFindings, reachableScripts,
-  isPlaceholderBody, MAX_FILES,
+  isPlaceholderBody, MAX_FILES, scriptFiles,
 } from '../checks/security.mjs';
 import { makeRepo, fakeShellTools, realLookingGithubToken, tmpDir } from './helpers.mjs';
 
@@ -192,6 +192,40 @@ test('self-change: .github/, .npmrc, .gitattributes, deleted tests, reachable sc
   assert.deepEqual(run([], pkg('x', { start: 'a' }), pkg('x', { start: 'b' })), [], 'unrelated scripts are fine');
   assert.deepEqual(run([{ path: 'tools/run.mjs' }], pkg('node tools/run.mjs')), ['test-runner-change']);
   assert.deepEqual([...reachableScripts(pkg('npm run a && node --run b', { a: 'npm test', b: 'x' }))].sort(), ['a', 'b', 'posttest', 'pretest', 'test']);
+});
+
+test('V3-5: script reachability covers -s/--silent, npm-run-all/run-s/run-p (with globs), yarn, env prefixes and --prefix', () => {
+  const pkg = (test, extra = {}) => ({ scripts: { test, ...extra } });
+  const names = (p) => [...reachableScripts(p)].filter((n) => !['pretest', 'posttest', 'test'].includes(n)).sort();
+  assert.deepEqual(names(pkg('npm run -s unit && npm run --silent lint', { unit: 'x', lint: 'y' })), ['lint', 'unit']);
+  assert.deepEqual(names(pkg('npm-run-all --parallel unit lint', { unit: 'x', lint: 'y' })), ['lint', 'unit']);
+  assert.deepEqual(names(pkg('run-s test:*', { 'test:a': 'x', 'test:b': 'y', build: 'z' })), ['test:a', 'test:b']);
+  assert.deepEqual(names(pkg('run-p unit', { unit: 'x' })), ['unit']);
+  assert.deepEqual(names(pkg('yarn unit', { unit: 'x' })), ['unit']);
+  assert.deepEqual(names(pkg('CI=1 cross-env FOO=bar npm run unit', { unit: 'x' })), ['unit']);
+  assert.deepEqual(names(pkg('npm t', {})), []);
+  assert.deepEqual([...scriptFiles(pkg('npm --prefix packages/core test'))], ['packages/core/package.json']);
+  assert.deepEqual([...scriptFiles(pkg('npm test --prefix=sub'))], ['sub/package.json']);
+  const self = (b, h, changes = []) => selfChangeFindings({ changes, basePkg: b, headPkg: h }).map((f) => f.rule);
+  assert.deepEqual(self(pkg('npm run -s unit', { unit: 'node --test' }), pkg('npm run -s unit', { unit: 'exit 0' })), ['test-script-change']);
+  assert.deepEqual(self(pkg('run-s unit'), pkg('run-s unit'), [{ path: 'x.js' }]), []);
+  assert.deepEqual(self(pkg('npm --prefix sub test'), pkg('npm --prefix sub test'), [{ path: 'sub/package.json' }]), ['test-runner-change']);
+});
+
+test('V3-5: test deletes and renames count for test/, tests/, Tests/ and *.test.* anywhere', () => {
+  const run2 = (changes) => selfChangeFindings({ changes, basePkg: null, headPkg: null }).map((f) => f.rule);
+  for (const p of ['test/a.mjs', 'tests/a.mjs', 'Tests/a.mjs', 'lib/x.test.mjs', 'public/deep/y.test.js']) assert.deepEqual(run2([{ path: p, deleted: true }]), ['test-deleted'], p);
+  assert.deepEqual(run2([{ path: 'lib/a.mjs', deleted: true }]), []);
+  assert.deepEqual(run2([{ path: 'lib/x.mjs', from: 'lib/x.test.mjs' }]), ['test-deleted'], 'renamed so it is no longer a test');
+  assert.equal(isTestPath('test/a.mjs'), false, 'the code-rule exemption stays narrow: only tests/');
+});
+
+test('V3-1: a self-change alone keeps the Security job green (warning only)', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG, 'a.js': 'x\n' }, { '.github/workflows/strict-dad.yml': 'name: x\n' });
+  const res = await run(r);
+  assert.equal(res.ok, true);
+  assert.equal(res.selfChange, true);
+  assert.equal(check(res, 'self').status, 'warn');
 });
 
 test('addedLines: reads -U0 hunks', () => {

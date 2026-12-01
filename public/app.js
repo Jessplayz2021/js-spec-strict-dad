@@ -60,7 +60,7 @@ function render(s) {
   body.replaceChildren();
   if (!s.recent.length) body.append(el('tr', {}, el('td', { colspan: '6', class: 'muted', text: 'No reviews yet.' })));
   for (const r of s.recent) {
-    const signed = r.verdict ? `AI ${r.verdict}, CI ${r.ci}` : '';
+    const signed = r.verdict ? `AI ${r.verdict}, CI ${r.ci}${r.cireason && r.cireason !== 'none' ? ` (${r.cireason})` : ''}` : '';
     const counts = [signed, r.reason ?? ''].filter(Boolean).join(' - ');
     const result = el('span', { class: `tag ${r.state}`, text: r.state });
     const link = r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Review' }) : '';

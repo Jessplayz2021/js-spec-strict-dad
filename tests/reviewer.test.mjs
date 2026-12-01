@@ -27,12 +27,12 @@ const PKG = JSON.stringify({ name: 'x', scripts: { test: 'node --test tests/' } 
 
 function pr({ repo = 'js-spec-hub', number = 5, sha = SHA('a'), base = 'main', baseSha = BS, draft = false, fork = false, labels = [], user = ME, type = 'User', ref = 'feature/x', title = 'Add a thing', body = 'Does a thing.' } = {}) {
   return {
-    number, state: 'open', draft, title, body, labels, user: { login: user, type },
+    number, state: 'open', draft, title, body, labels, user: { login: user, type }, created_at: '2026-12-01T09:00:00Z',
     head: { sha, ref, repo: { full_name: fork ? `someone/${repo}` : `${ME}/${repo}` } },
     base: { ref: base, sha: baseSha, repo: { full_name: `${ME}/${repo}` } },
   };
 }
-const run = (head, over = {}) => ({ id: 77, head_sha: head, event: 'pull_request', path: '.github/workflows/strict-dad.yml', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over });
+const run = (head, over = {}) => ({ id: 77, head_sha: head, event: 'pull_request', path: '.github/workflows/strict-dad.yml', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', head_repository: { full_name: `${ME}/${over.repo ?? 'js-spec-hub'}` }, referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over });
 const JOBS = [{ name: 'strict-dad / Tests', status: 'completed', conclusion: 'success' }, { name: 'strict-dad / Security', status: 'completed', conclusion: 'success' }];
 const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '+export const a = 1;' };
 
@@ -40,7 +40,7 @@ const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletion
  * A fake GitHub. `prs`: repo -> [pr]; `prView(repo, n, callNo)` can override GET /pulls/n;
  * `runs`: head -> [run] (default one good run); `files`, `diffs`: head -> value; `pkgs`: ref -> text|null.
  */
-function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null } = {}) {
+function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null, timeline = [] } = {}) {
   const written = { statuses: [], reviews: [] };
   const views = {};
   const find = (repo, n) => (repos[repo] ?? []).find((p) => p.number === n);
@@ -51,6 +51,7 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
     ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/commits\/main$/, () => ({ json: { sha: WF } })],
     ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/compare\/[0-9a-f]{40}\.\.\.main$/, () => ({ json: { status: olderMain ? 'ahead' : 'diverged' } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/commits\/([0-9a-f]{40})\/pulls/, (c, m) => ({ json: withHead(m[1], m[2]) })],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/issues\/(\d+)\/timeline/, () => (timeline instanceof Error ? { status: 502 } : { json: timeline })],
     ['GET', /^\/search\/issues\?q=([^&]+)/, (c, m) => {
       const q = decodeURIComponent(m[1]);
       const [, repo, h] = /repo:Jessplayz2021\/(\S+) is:pr ([0-9a-f]{40})/.exec(q);
@@ -97,7 +98,7 @@ const verdictRun = (verdict) => async ({ prompt }) => {
 };
 const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = Date.now } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = Date.now, trustedShas = () => new Set([WF]) } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const checkouts = [];
@@ -106,7 +107,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude,
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas,
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       checkout: async (opts) => { checkouts.push(opts); return { dir: 'C:/tmp/co', removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
@@ -176,7 +177,7 @@ test('review: frozen pair from compare, CI verified, one signed v2 review, ledge
   assert.deepEqual(w.written.statuses.map((c) => c.body.state), ['pending', 'success']);
   assert.equal(w.written.reviews.length, 1);
   const v = verifyMarker(lastReview(w), KEY, expectFor());
-  assert.deepEqual(v, { ok: true, repo: 'jessplayz2021/js-spec-hub', pr: 5, head: SHA('a'), base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', wf: WF });
+  assert.deepEqual(v, { ok: true, repo: 'jessplayz2021/js-spec-hub', pr: 5, head: SHA('a'), base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF });
   assert.equal(ctx.ledger.final(K()).result, 'pass');
   assert.ok(w.calls.some((c) => c.path === `/repos/${ME}/js-spec-hub/compare/${BS}...${SHA('a')}` && c.headers.Accept === 'application/vnd.github.diff'), 'the diff comes from compare');
   assert.ok(!w.calls.some((c) => /\/pulls\/5$/.test(c.path) && c.headers.Accept === 'application/vnd.github.diff'), 'never from /pulls/n');
@@ -223,8 +224,8 @@ test('fail closed: the compare file cap (300) means a signed fail, and the CLI n
   await once(ctx);
   assert.equal(ctx.runs.length, 0);
   const v = verifyMarker(lastReview(ctx.w), KEY, expectFor());
-  assert.equal(v.verdict, 'fail');
-  assert.equal(v.ci, 'fail');
+  assert.equal(v.verdict, 'fail', 'what can\'t be inspected can\'t pass the review');
+  assert.equal(v.cireason, 'none', 'CI itself was green: cireason only describes CI');
   assert.equal(ctx.ledger.final(K()).result, 'fail');
   assert.equal(ctx.w.written.statuses.at(-1).body.state, 'failure');
   assert.match(lastReview(ctx.w), /couldn't check every file/);
@@ -258,7 +259,8 @@ test('fail closed: no file list at all is a signed fail', () => {
 test('fail closed: CI failed, untrusted pipeline or missing jobs -> signed ci=fail, verdict fail, no CLI', async (t) => {
   const cases = [
     { runs: { [SHA('a')]: [run(SHA('a'), { conclusion: 'failure' })] } },
-    { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@evil`, sha: SHA('f') }] })] } },
+    { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/other.yml@main`, sha: WF }] })] } },
+    { runs: { [SHA('a')]: [run(SHA('a'), { head_repository: { full_name: 'someone/js-spec-hub' } })] } },
     { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: undefined })] } },
     { jobs: [JOBS[0]] },
   ];
@@ -272,7 +274,8 @@ test('fail closed: CI failed, untrusted pipeline or missing jobs -> signed ci=fa
     assert.equal(v.wf, 'none');
     assert.equal(ctx.ledger.final(K()).result, 'fail');
     assert.equal(ctx.w.written.statuses.at(-1).body.state, 'failure');
-    assert.match(lastReview(ctx.w), /CI not verified/);
+    assert.match(lastReview(ctx.w), /CI failed/);
+    assert.equal(v.cireason, 'failed');
   }
 });
 
@@ -300,7 +303,7 @@ test('temporary: CI still running, GitHub errors, an older Strict Dad, package.j
   let clock = Date.parse('2026-12-01T10:00:00Z');
   const variants = [
     ['running', { runs: { [SHA('a')]: [run(SHA('a')), run(SHA('a'), { id: 99, status: 'in_progress', conclusion: null })] } }, /still going/],
-    ['older main', { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: SHA('9') }] })] }, olderMain: true }, /older Strict Dad/],
+    ['untrusted pipeline', { runs: { [SHA('a')]: [run(SHA('a'), { referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: SHA('9') }] })] } }, /isn't in trusted-pipeline\.json/],
     ['contents 500', { contentsStatus: 500 }, /couldn't read package\.json/],
     ['cancelled', { runs: { [SHA('a')]: [run(SHA('a'), { conclusion: 'cancelled' })] } }, /cancelled/],
   ];
@@ -417,9 +420,13 @@ test('self-change: .github/, .npmrc, .gitattributes, a deleted test or a test-sc
     assert.equal(ctx.runs.length, 1, JSON.stringify(v).slice(0, 80));
     const m = verifyMarker(lastReview(ctx.w), KEY, expectFor());
     assert.equal(m.ci, 'fail');
-    assert.equal(m.verdict, 'fail', 'Strict Dad\'s own finding makes the AI verdict fail too');
+    assert.equal(m.cireason, 'self-change');
+    assert.equal(m.wf, WF, 'CI was green and bound: the pipeline is named');
+    assert.equal(m.verdict, 'pass', 'the AI verdict is independent of self-change (V3-1)');
     assert.match(lastReview(ctx.w), /changes its own checks - needs Jess's explicit override in IDM/);
     assert.match(ctx.runs[0].prompt, /changes its own checks/);
+    assert.equal(ctx.w.written.statuses.at(-1).body.state, 'failure');
+    assert.match(ctx.w.written.statuses.at(-1).body.description, /Jess decides in IDM/);
   }
 });
 
@@ -496,7 +503,7 @@ test('a signed fail is final: no re-review, retry refused, until the ledger entr
   await once(ctx);
   assert.equal(ctx.runs.length, 1, 'not reviewed again');
   assert.equal(ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' }), false);
-  assert.throws(() => ctx.ledger.record(K(), { verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }), /signed fail/);
+  assert.throws(() => ctx.ledger.record(K(), { verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF, basesha: BS }), /different result is already signed/);
   ctx.ledger.clear(K());
   await once(ctx);
   assert.equal(ctx.runs.length, 2, 'cleared: reviewed again');
@@ -582,4 +589,50 @@ test('summary counts carry no repo names or titles', async (t) => {
   const c = ctx.reviewer.counts();
   assert.deepEqual(Object.keys(c).sort(), ['failedToday', 'passedToday', 'queued', 'reviewedToday']);
   assert.ok(Object.values(c).every((v) => Number.isInteger(v)));
+});
+
+// ---------- marker v3 ----------
+
+test('v3: js-spec-strict-dad itself is always cireason=self-change, with the AI verdict kept', async (t) => {
+  const repo = 'js-spec-strict-dad';
+  const w = world({ repos: { [repo]: [pr({ repo })] }, runs: { [SHA('a')]: [run(SHA('a'), { repo, path: '.github/workflows/self-test.yml' })] } });
+  const ctx = setup(t, { w });
+  await once(ctx);
+  const m = verifyMarker(lastReview(w), KEY, { repo: `${ME}/${repo}`, pr: 5, head: SHA('a'), base: 'main' });
+  assert.equal(m.verdict, 'pass');
+  assert.equal(m.ci, 'fail');
+  assert.equal(m.cireason, 'self-change');
+});
+
+test('v3: an unreadable trusted-pipeline.json is never a pass and never signed (pending, retried)', async (t) => {
+  const ctx = setup(t, { trustedShas: () => { throw new Error('trusted-pipeline.json doesn\'t exist'); } });
+  await once(ctx);
+  assert.equal(ctx.w.written.reviews.length, 0);
+  assert.equal(ctx.ledger.has(K()), false);
+  assert.equal(ctx.w.written.statuses.at(-1).body.state, 'pending');
+  assert.match(ctx.w.written.statuses.at(-1).body.description, /trusted-pipeline\.json/);
+});
+
+test('V3-2 end to end: retargeted after the only run -> waits, then a signed cireason=failed (never a pass)', async (t) => {
+  let clock = Date.parse('2026-12-01T12:00:00Z');
+  const w = world({ timeline: [{ event: 'base_ref_changed', created_at: '2026-12-01T11:00:00Z' }] });
+  const ctx = setup(t, { w, now: () => clock, config: { missingCiMinutes: 20 } });
+  await once(ctx);
+  assert.equal(w.written.reviews.length, 0, 'waits for a run against the new base');
+  assert.equal(ctx.ledger.has(K()), false);
+  clock += 21 * 60_000;
+  ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' });
+  await settle(ctx.reviewer);
+  const m = verifyMarker(lastReview(w), KEY, expectFor());
+  assert.equal(m.cireason, 'failed');
+  assert.equal(m.verdict, 'fail');
+  assert.match(lastReview(w), /since the PR's base was last set/);
+  assert.equal(ctx.runs.length, 0);
+});
+
+test('v3: a timeline read error is temporary (nothing signed)', async (t) => {
+  const ctx = setup(t, { w: world({ timeline: new Error('502') }) });
+  await once(ctx);
+  assert.equal(ctx.w.written.reviews.length, 0);
+  assert.match(ctx.w.written.statuses.at(-1).body.description, /timeline/);
 });

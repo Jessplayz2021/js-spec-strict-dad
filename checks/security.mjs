@@ -391,36 +391,99 @@ export function lockfileFindings({ files, read, changed = new Set() }) {
 
 // ---------------------------------------------------------------- changes to the checks themselves
 
-/** npm scripts reachable from test/pretest/posttest (following `npm run x`, `npm test`, `node --run x`). */
-export function reachableScripts(pkg) {
+// How npm-style commands inside a script reach other scripts. Handles: npm/pnpm/yarn run|run-script
+// [-s|--silent|--if-present ...] <name>, npm test|t|tst, yarn <name>, node --run <name>,
+// npm-run-all / run-s / run-p <names or globs>, and --prefix/-C/--cwd/--dir <dir> (another
+// package: its package.json then counts as a file the tests run). Env assignments, cross-env and
+// npx in front are skipped.
+const PM = new Set(['npm', 'pnpm', 'yarn']);
+const RUNNERS = new Set(['npm-run-all', 'run-s', 'run-p', 'npm-run-all2']);
+const DIR_FLAGS = new Set(['--prefix', '-C', '--cwd', '--dir']);
+const VALUE_FLAGS = new Set(['--max-parallel', '--workspace', '-w', '--filter', '-F', '--npm-path']);
+const YARN_BUILTINS = new Set(['install', 'add', 'remove', 'upgrade', 'init', 'info', 'config', 'cache', 'global', 'link', 'unlink', 'workspace', 'workspaces', 'why', 'dlx', 'exec', 'node']);
+
+function scriptRefs(text, scripts) {
+  const names = [];
+  const dirs = [];
+  const expand = (pattern) => {
+    if (!pattern.includes('*')) return [pattern];
+    const re = new RegExp(`^${pattern.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^:]*')}$`);
+    return Object.keys(scripts).filter((k) => re.test(k));
+  };
+  for (const raw of String(text).split(/&&|\|\||;|\|/)) {
+    const tok = raw.trim().split(/\s+/).map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean);
+    let i = 0;
+    while (i < tok.length && (/^[A-Za-z_][\w]*=/.test(tok[i]) || tok[i] === 'cross-env' || tok[i] === 'npx' || tok[i] === 'env')) i += 1;
+    const cmd = tok[i];
+    const rest = tok.slice(i + 1);
+    if (PM.has(cmd)) {
+      const pos = [];
+      let dir = null;
+      for (let k = 0; k < rest.length; k += 1) {
+        const t = rest[k];
+        if (DIR_FLAGS.has(t)) { dir = rest[k + 1] ?? null; k += 1; continue; }
+        if (/^--prefix=/.test(t)) { dir = t.slice(9); continue; }
+        if (VALUE_FLAGS.has(t)) { k += 1; continue; }
+        if (t === '--') break;
+        if (t.startsWith('-')) continue;
+        pos.push(t);
+      }
+      let target = null;
+      if (['test', 't', 'tst'].includes(pos[0])) target = 'test';
+      else if (pos[0] === 'run' || pos[0] === 'run-script') target = pos[1] ?? null;
+      else if (cmd === 'yarn' && pos[0] && !YARN_BUILTINS.has(pos[0])) target = pos[0];
+      if (dir) dirs.push(dir);
+      else if (target) names.push(...expand(target));
+    } else if (RUNNERS.has(cmd)) {
+      for (let k = 0; k < rest.length; k += 1) {
+        const t = rest[k];
+        if (VALUE_FLAGS.has(t)) { k += 1; continue; }
+        if (!t.startsWith('-')) names.push(...expand(t));
+      }
+    } else if (cmd === 'node' && rest[0] === '--run' && rest[1]) {
+      names.push(rest[1]);
+    }
+  }
+  return { names, dirs };
+}
+
+function scriptGraph(pkg) {
   const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
   const seen = new Set();
+  const dirs = new Set();
   const todo = [...TEST_SCRIPTS];
   while (todo.length) {
     const name = todo.pop();
     if (seen.has(name)) continue;
     seen.add(name);
     for (const pre of ['pre', 'post']) if (Object.hasOwn(scripts, `${pre}${name}`)) todo.push(`${pre}${name}`);
-    const text = typeof scripts[name] === 'string' ? scripts[name] : '';
-    for (const m of text.matchAll(/\b(?:npm|pnpm|yarn)\s+(?:run(?:-script)?\s+)?([\w:.-]+)|\bnode\s+--run\s+([\w:.-]+)/g)) {
-      const target = m[1] || m[2];
-      if (target === 'test' || target === 't') todo.push('test');
-      else if (m[0].includes('run') || m[2]) todo.push(target);
-    }
+    const r = scriptRefs(typeof scripts[name] === 'string' ? scripts[name] : '', scripts);
+    todo.push(...r.names);
+    for (const d of r.dirs) dirs.add(d);
   }
-  return seen;
+  return { names: seen, dirs };
 }
 
-/** Files the reachable test scripts name directly (node tools/x.mjs, bash run.sh). */
+/** npm scripts reachable from test/pretest/posttest. */
+export function reachableScripts(pkg) {
+  return scriptGraph(pkg).names;
+}
+
+/** Files the reachable test scripts run directly (node tools/x.mjs, bash run.sh), and other packages they run (--prefix dir -> dir/package.json). */
 export function scriptFiles(pkg) {
   const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
   const out = new Set();
-  for (const name of reachableScripts(pkg)) {
+  const g = scriptGraph(pkg);
+  for (const name of g.names) {
     const text = typeof scripts[name] === 'string' ? scripts[name] : '';
     for (const m of text.matchAll(/(?:^|[\s"'=])\.?\/?([\w./-]+\.(?:m?js|cjs|ts|sh|ps1|bat|cmd))\b/g)) out.add(m[1].replace(/^\.\//, ''));
   }
+  for (const d of g.dirs) out.add(path.posix.normalize(`${d.replace(/\\/g, '/').replace(/\/$/, '')}/package.json`).replace(/^\.\//, ''));
   return out;
 }
+
+/** Test code as far as deletions and renames go: top-level test/, tests/ or Tests/, or any *.test.* file. */
+export const isTestRelated = (p) => /^(?:test|tests|Tests)\//.test(p) || /(?:^|\/)[^/]*\.test\.[^/]+$/.test(p);
 
 /**
  * Everything a PR changes about its own checks. `changes` = [{ path, from?, deleted }].
@@ -428,7 +491,9 @@ export function scriptFiles(pkg) {
  */
 export function selfChangeFindings({ changes, basePkg, headPkg }) {
   const out = [];
-  const add = (file, rule, what) => out.push({ file, line: 0, rule, message: `${what}: ${SELF_CHECK_MESSAGE}.`, severity: 'fail' });
+  // A warning, not a failure: self-change is decided from the file list by the reviewer and by IDM,
+  // never from this job's status (statuses are forgeable). The Security job stays green for it.
+  const add = (file, rule, what) => out.push({ file, line: 0, rule, message: `${what}: ${SELF_CHECK_MESSAGE}.`, severity: 'warn' });
   const touched = (p) => changes.some((c) => c.path === p || c.from === p);
   for (const c of changes) {
     for (const p of [c.path, c.from].filter(Boolean)) {
@@ -436,9 +501,9 @@ export function selfChangeFindings({ changes, basePkg, headPkg }) {
       if (/(?:^|\/)\.npmrc$/.test(p)) { add(p, 'npmrc-change', 'changes .npmrc'); break; }
       if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
     }
-    if (c.deleted && isTestPath(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
-    // Moving a test out of tests/, or renaming it so the test runner no longer picks it up, is a deletion too.
-    if (c.from && isTestPath(c.from) && (!isTestPath(c.path) || (isTestFileName(c.from) && !isTestFileName(c.path)))) add(c.from, 'test-deleted', `moves a test out of the test suite (to ${c.path})`);
+    if (c.deleted && isTestRelated(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
+    // Moving a test out of the test folders, or renaming it so the test runner no longer picks it up, is a deletion too.
+    if (c.from && isTestRelated(c.from) && (!isTestRelated(c.path) || (isTestFileName(c.from) && !isTestFileName(c.path)))) add(c.from, 'test-deleted', `moves a test out of the test suite (to ${c.path})`);
   }
   const get = (pkg, k) => (pkg && pkg.scripts && typeof pkg.scripts[k] === 'string' ? pkg.scripts[k] : null);
   const names = new Set([...reachableScripts(basePkg), ...reachableScripts(headPkg)]);
@@ -653,7 +718,7 @@ export async function runChecks({ repo, base, head, all = false, shellTools = de
     r.status = r.findings.some((f) => f.severity === 'fail') ? 'fail' : r.findings.length ? 'warn' : 'pass';
   }
   const checks = CHECKS.map(([id]) => results[id]);
-  return { ok: checks.every((c) => c.status !== 'fail'), checks, changedFiles: changes.length, selfChange: results.self.status === 'fail' };
+  return { ok: checks.every((c) => c.status !== 'fail'), checks, changedFiles: changes.length, selfChange: results.self.findings.length > 0 };
 }
 
 // ---------------------------------------------------------------- output

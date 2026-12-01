@@ -161,9 +161,10 @@ test('fork PRs and other events are skipped, not run with a half-working token',
   assert.match(text, /github\.event\.pull_request\.head\.repo\.full_name != github\.repository/);
 });
 
-test('the report job says "changes its own checks" for .github/ and test-script changes', () => {
+test('self-change never fails the Security job (V3-1): the report job only notes it on success', () => {
   const text = read('.github/workflows/strict-dad.yml');
-  assert.match(text, /needs Jess's explicit override in IDM/);
+  assert.match(text, /post success strict-dad\/security "Passed; changes its own checks \(Jess decides in IDM\)"/);
+  assert.doesNotMatch(text, /post failure strict-dad\/security "[^"]*changes its own checks/);
   assert.match(text, /self-change: \$\{\{ steps\.check\.outputs\.self-change \}\}/);
 });
 

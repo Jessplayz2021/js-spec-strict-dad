@@ -20,9 +20,10 @@ import { createReviewer, defaultFileExists } from './lib/reviewer.mjs';
 import { findClaude, runClaude } from './lib/claude.mjs';
 import { checkoutCommit, basicHeader } from './lib/checkout.mjs';
 import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } from './lib/remote.mjs';
-import { demoGitHub, demoRunClaude, demoCheckout } from './lib/demo.mjs';
+import { demoGitHub, demoRunClaude, demoCheckout, DEMO_WORKFLOW_SHA } from './lib/demo.mjs';
+import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
-import { Ledger, ledgerKey } from './lib/ledger.mjs';
+import { Ledger, ledgerKey, sameTuple } from './lib/ledger.mjs';
 import crypto from 'node:crypto';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -71,9 +72,10 @@ function readJson(req, max = 16 * 1024) {
 
 const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
 /**
- * /api/verify for IDM (marker-v2). Strict request types; valid only when the MAC is right, the
- * fields match the request, and the ledger's final entry for repo|pr|head|base is a pass with no
- * fail before it. Anything uncertain is { valid: false, reason }. -> { status, body }
+ * /api/verify for IDM (marker v3). Strict request types; `valid` means the marker is authentic and
+ * current: the MAC is right, the fields match the request, and the ledger's final tuple for
+ * repo|pr|head|base equals the marker's tuple exactly. Whether that tuple is mergeable (verdict,
+ * ci, cireason) is IDM's rule. Anything uncertain is { valid: false, reason }. -> { status, body }
  */
 export function verifyRequest(b, key, ledger) {
   const bad = { status: 400, body: { valid: false, reason: 'bad-request' } };
@@ -85,15 +87,13 @@ export function verifyRequest(b, key, ledger) {
   try {
     const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base });
     if (!r.ok) return { status: 200, body: { valid: false, reason: r.reason } };
-    const fields = { verdict: r.verdict, ci: r.ci, wf: r.wf, basesha: r.basesha };
+    const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha };
     const no = (reason) => ({ status: 200, body: { valid: false, reason, ...fields } });
     if (!ledger) return no('no-ledger');
     const lk = ledgerKey(r.repo, r.pr, r.head, r.base);
     const fin = ledger.final(lk);
     if (!fin) return no('not-in-ledger');
-    if (ledger.hasFail(lk)) return no('ledger-has-fail');
-    if (fin.result !== 'pass' || r.verdict !== 'pass' || r.ci !== 'pass') return no('not-a-pass');
-    if (fin.verdict !== r.verdict || fin.ci !== r.ci || fin.wf !== r.wf || fin.basesha !== r.basesha) return no('ledger-mismatch');
+    if (!sameTuple(fin, r)) return no('ledger-mismatch');
     return { status: 200, body: { valid: true, ...fields } };
   } catch {
     return { status: 200, body: { valid: false, reason: 'error' } };
@@ -267,7 +267,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     await auth.connect();
     reviewer = createReviewer({
       config, state: new StateStore(null), ledger, log,
-      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
+      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, trustedShas: () => new Set([DEMO_WORKFLOW_SHA]), findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
     });
   } else {
     const loaded = loadConfig(path.join(ROOT, 'config.json'));
@@ -286,6 +286,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
       config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), ledger, log,
       deps: {
         gh: auth.gh, login: auth.login, token: auth.token, key: () => key,
+        trustedShas: () => readTrustedShas(config.trustedPipelineFile || trustedPipelinePath()),
         findClaude: () => findClaude({ override: config.claudePath }),
         runClaude: (opts) => runClaude(opts),
         checkout: (opts) => checkoutCommit(opts),

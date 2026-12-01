@@ -72,40 +72,46 @@ test('actions need the app header; strict CSP on the page', async (t) => {
 const H = 'c'.repeat(40);
 const BS = 'b'.repeat(40);
 const WF = 'e'.repeat(40);
-const F = { repo: 'Jessplayz2021/js-spec-hub', pr: 4, head: H, base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', wf: WF };
+const F = { repo: 'Jessplayz2021/js-spec-hub', pr: 4, head: H, base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF };
 const LK = ledgerKey(F.repo, 4, H, 'main');
 const req = (marker, over = {}) => ({ repo: F.repo, pr: 4, head: H, base: 'main', marker, ...over });
 const post = (port, body, headers = { 'X-Strict-Dad': '1' }) => request(port, '/api/verify', { method: 'POST', headers, body });
+const tuple = (f) => ({ verdict: f.verdict, ci: f.ci, cireason: f.cireason, wf: f.wf, basesha: f.basesha });
 
-test('/api/verify v2: valid only with a good MAC, matching fields and a ledger pass', async (t) => {
+test('/api/verify v3: valid only with a good MAC, matching fields and the exact ledger tuple; returns cireason', async (t) => {
   const ledger = new Ledger(null);
   const { port } = await serve(t, { ledger });
-  const marker = `review\n\n${makeMarker({ key: KEY, ...F })}`;
-  assert.deepEqual((await post(port, req(marker))).json, { valid: false, reason: 'not-in-ledger', verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }, 'a correct marker the reviewer never recorded');
-  ledger.record(LK, { verdict: 'pass', ci: 'pass', wf: WF, basesha: BS });
+  const marker = `review
+
+${makeMarker({ key: KEY, ...F })}`;
+  assert.deepEqual((await post(port, req(marker))).json, { valid: false, reason: 'not-in-ledger', ...tuple(F) }, 'a correct marker the reviewer never recorded');
+  ledger.record(LK, tuple(F));
   const ok = await post(port, req(marker));
-  assert.deepEqual(ok.json, { valid: true, verdict: 'pass', ci: 'pass', wf: WF, basesha: BS });
+  assert.deepEqual(ok.json, { valid: true, ...tuple(F) });
   assert.equal((await post(port, req(marker.replace('verdict=pass', 'verdict=fail')))).json.reason, 'bad-mac');
   assert.equal((await post(port, req(marker, { head: 'd'.repeat(40) }))).json.reason, 'wrong-head');
   assert.equal((await post(port, req(marker, { base: 'release' }))).json.reason, 'wrong-base');
   assert.equal((await post(port, req(marker, { pr: 5 }))).json.reason, 'wrong-pr');
-  assert.equal((await post(port, req(`${marker}\n${marker}`))).json.reason, 'duplicate-marker');
+  assert.equal((await post(port, req(`${marker}
+${marker}`))).json.reason, 'duplicate-marker');
   assert.equal((await post(port, req('no marker'))).json.reason, 'no-marker');
   assert.doesNotMatch(ok.text, new RegExp(KEY.toString('hex')));
 });
 
-test('/api/verify v2: a signed fail anywhere in the ledger history, or a mismatch, is never valid', async (t) => {
+test('/api/verify v3: a self-change or failed tuple is valid (authentic) when the ledger holds exactly it; IDM decides mergeability', async (t) => {
   const ledger = new Ledger(null);
   const { port } = await serve(t, { ledger });
-  ledger.entries[LK] = [{ result: 'fail', verdict: 'fail', ci: 'pass', wf: WF, basesha: BS }, { result: 'pass', verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }];
-  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-has-fail');
-  ledger.entries[LK] = [{ result: 'pass', verdict: 'pass', ci: 'pass', wf: 'f'.repeat(40), basesha: BS }];
+  const self = { ...F, ci: 'fail', cireason: 'self-change' };
+  ledger.record(LK, tuple(self));
+  assert.deepEqual((await post(port, req(makeMarker({ key: KEY, ...self })))).json, { valid: true, ...tuple(self) });
+  // A marker for any other tuple of the same pair (e.g. a forged "none") is never valid.
   assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-mismatch');
-  ledger.entries[LK] = [{ result: 'fail', verdict: 'fail', ci: 'fail', wf: 'none', basesha: BS }];
-  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F, verdict: 'fail', ci: 'fail', wf: 'none' })))).json.valid, false, 'a signed fail marker is never valid');
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...self, verdict: 'fail' })))).json.reason, 'ledger-mismatch');
+  ledger.entries[LK] = [{ result: 'pass', ...tuple(F), wf: 'f'.repeat(40) }];
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-mismatch');
 });
 
-test('/api/verify v2: strict request types, 400 otherwise; 413 when too big; header and method guards', async (t) => {
+test('/api/verify v3: strict request types, 400 otherwise; 413 when too big; header and method guards', async (t) => {
   const { port } = await serve(t, { ledger: new Ledger(null) });
   const m = makeMarker({ key: KEY, ...F });
   for (const bad of [{}, req(m, { pr: '4' }), req(m, { pr: 4.5 }), req(m, { head: 'abc' }), req(m, { head: H.toUpperCase() }), req(m, { base: '' }), req(m, { base: 5 }), req(m, { repo: 7 }), req(42), { ...req(m), extra: 1 }, [req(m)]]) {
@@ -126,7 +132,7 @@ test('/api/verify with no key loaded says so (valid:false)', async (t) => {
 
 test('/api/ledger/clear: needs the header AND a one-time token that only the page (same-origin) gets', async (t) => {
   const ledger = new Ledger(null);
-  ledger.record(LK, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS });
+  ledger.record(LK, { verdict: 'fail', ci: 'pass', cireason: 'none', wf: WF, basesha: BS });
   const { port } = await serve(t, { ledger });
   const ids = { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' };
   const hdr = { 'X-Strict-Dad': '1' };
