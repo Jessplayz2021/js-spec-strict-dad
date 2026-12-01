@@ -17,8 +17,10 @@
 //                base_ref, head_ref, run_id, runner_environment.
 //   bindMergeCommit({ commit, head, isAncestorOrEqual })  -> the token's `sha` (the merge commit)
 //     must have parents [ancestor-or-equal of the current base head, H].
-//   createJwksCache({ fetchJson })  keys by kid, refetches once on an unknown kid.
+//   createJwksCache({ fetchJson })  keys by kid (24 h), one refetch per unknown kid (at most once a
+//                minute; inside that minute an unknown kid is temporary), back-off after a failure.
 //   readZipEntry(zipBuffer, 'attestation.jwt')  the artifact is a one-file zip.
+//   isAttestingPipeline(strictDadYmlText)  the pipeline at a SHA has the v4 Attest job.
 //
 // Every function fails closed: anything unexpected is { ok: false, reason } (or a throw from
 // readZipEntry / the JWKS fetch, which callers treat as "can't verify").
