@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  blankJs, scanJs, scanSecrets, sensitiveFileReason, dependencyFindings, lockfileFindings, addedLines,
-  runChecks, isTestPath, testScriptChanges, renderMarkdown, safeText, main, SELF_CHECK_MESSAGE,
+  blankJs, lexJs, scanJs, scanSecrets, sensitiveFileReason, dependencyFindings, lockfileFindings, addedLines,
+  runChecks, isTestPath, renderMarkdown, safeText, main, SELF_CHECK_MESSAGE, selfChangeFindings, reachableScripts,
+  isPlaceholderBody, MAX_FILES,
 } from '../checks/security.mjs';
 import { makeRepo, fakeShellTools, realLookingGithubToken, tmpDir } from './helpers.mjs';
 
 const rules = (src, opts) => scanJs(src, opts).map((f) => `${f.rule}@${f.line}`);
+const has = (src, rule) => scanJs(src).some((f) => f.rule === rule);
 
 // ---------- the lexer ----------
 
@@ -17,76 +19,55 @@ test('lexer: comments, strings, templates and regex bodies are blanked, code and
   const src = "// no innerHTML here\nconst a = 'el.innerHTML = x'; /* eval( */\nconst re = /innerHTML\\s*=/;\nconst t = `${b.innerHTML = 1} text eval(`;\n";
   const out = blankJs(src);
   assert.equal(out.length, src.length);
-  assert.equal(out.split('\n').length, src.split('\n').length);
   assert.doesNotMatch(out.split('\n')[0], /innerHTML/);
   assert.doesNotMatch(out.split('\n')[1], /innerHTML|eval/);
   assert.doesNotMatch(out.split('\n')[2], /innerHTML/);
   assert.match(out.split('\n')[3], /b\.innerHTML = 1/, 'code inside ${ } is still code');
   assert.doesNotMatch(out.split('\n')[3], /eval/);
+  assert.match(lexJs("x = 'child_process';", { keepStrings: true }).text, /child_process/);
 });
 
-test('lexer: division is not mistaken for a regex', () => {
-  const out = blankJs('const x = a / b; el.innerHTML = y / 2;');
-  assert.match(out, /el\.innerHTML = y/);
+test('lexer: division is not a regex; an unterminated regex literal is a finding', () => {
+  assert.match(blankJs('const x = a / b; el.innerHTML = y / 2;'), /el\.innerHTML = y/);
+  assert.deepEqual(rules('const x = (/abc\n);'), ['lexer@1']);
 });
 
-// ---------- code rules: true positives ----------
+// ---------- code rules ----------
 
-test('code rules: innerHTML, outerHTML, insertAdjacentHTML, document.write, eval, Function, string timers, vm', () => {
-  assert.deepEqual(rules('el.innerHTML = html;'), ['inner-html@1']);
-  assert.deepEqual(rules('el.innerHTML += more;'), ['inner-html@1']);
-  assert.deepEqual(rules('node.outerHTML = s;'), ['inner-html@1']);
-  assert.deepEqual(rules("el.insertAdjacentHTML('beforeend', s);"), ['insert-adjacent-html@1']);
-  assert.deepEqual(rules('document.write(s);'), ['document-write@1']);
-  assert.deepEqual(rules('const r = eval(code);'), ['eval@1']);
-  assert.deepEqual(rules("const f = new Function('a', body);"), ['new-function@1']);
-  assert.deepEqual(rules("const f = Function('return 1');"), ['new-function@1']);
-  assert.deepEqual(rules("setTimeout('doIt()', 10);"), ['string-timer@1']);
-  assert.deepEqual(rules("vm.runInNewContext(src, {});"), ['vm-run@1']);
+test('code rules: innerHTML in every spelling, eval in every spelling, Function, timers, vm, \\u escapes', () => {
+  for (const src of ['el.innerHTML = h;', 'el.innerHTML += h;', 'el.outerHTML = h;', 'el.innerHTML ??= h;', 'el.innerHTML ||= h;', 'el.innerHTML &&= h;', "el['innerHTML'] = h;", 'el["outerHTML"] = h;']) assert.ok(has(src, 'inner-html'), src);
+  assert.ok(has("el.insertAdjacentHTML('beforeend', s);", 'insert-adjacent-html'));
+  assert.ok(has('document.write(s);', 'document-write'));
+  for (const src of ['eval(code);', '(0, eval)(code);', 'const e = eval;', 'window.eval(x);', "globalThis['eval'](x);", 'self.Function("x");']) assert.ok(has(src, 'eval'), src);
+  for (const src of ["new Function('a', b);", "Function('return 1');", "(() => {}).constructor('return 1')();", "x['constructor']('y');"]) assert.ok(has(src, 'new-function'), src);
+  assert.ok(has("setTimeout('doIt()', 10);", 'string-timer'));
+  assert.ok(has('vm.runInNewContext(src, {});', 'vm-run'));
+  assert.ok(has('const \\u0065val = 1;', 'unicode-escape'));
+  assert.ok(!has("const s = '\\u0065';", 'unicode-escape'), 'escapes inside strings are fine');
 });
 
-test('shell rules: shell: true, exec/execSync from child_process (named, aliased, namespace, require)', () => {
-  assert.deepEqual(rules("spawn('git', ['x'], { shell: true });"), ['shell-true@1']);
-  assert.deepEqual(rules("execFile('git', [], { shell: 'bash' });"), ['shell-true@1']);
-  assert.ok(rules("import { exec } from 'node:child_process';\nexec(`git ${x}`);").includes('exec@2'));
-  assert.ok(rules("import { execSync as run } from 'child_process';\nrun('ls');").includes('exec@2'));
-  assert.ok(rules("import * as cp from 'node:child_process';\ncp.exec('ls');").includes('exec@2'));
-  assert.ok(rules("const cp = require('child_process');\ncp.execSync('ls');").includes('exec@2'));
-  assert.ok(rules("const { exec } = require('child_process');\nexec('ls');").includes('exec@2'));
-  assert.ok(rules("require('child_process').exec('ls');").includes('exec@1'));
-  assert.deepEqual(scanJs("spawn('cmd.exe', ['/c', x]);").map((f) => f.severity), ['warn']);
+test('shell rules: any shell option, child_process in any form, createRequire, exec()', () => {
+  for (const src of ["spawn('git', [], { shell: true });", "execFile('git', [], { shell: 'bash' });", 'opts.shell = true;', "opts['shell'] = 1;", 'spawn(x, y, { shell: useShell });']) assert.ok(has(src, 'shell-option'), src);
+  assert.ok(!has("execFile('git', [], { shell: false });", 'shell-option'));
+  for (const src of ["import { execFile } from 'node:child_process';", "const cp = await import('child_process');", "require('child_process');"]) assert.ok(has(src, 'child-process'), src);
+  assert.ok(has("import { createRequire } from 'node:module';", 'child-process'));
+  assert.ok(has('exec(`git ${x}`);', 'exec'));
+  assert.equal(scanJs("spawn('cmd.exe', ['/c', x]);").find((f) => f.rule === 'shell-binary').severity, 'warn');
 });
 
-// ---------- code rules: the family's real patterns must NOT trip ----------
-
-test('real patterns: the hub app.js header comment "no innerHTML" is fine', () => {
-  const hub = "// JS SPEC // HUB - browser app. No framework, no build step, no innerHTML: every bit of text\nconst x = 1;\n";
-  assert.deepEqual(scanJs(hub), []);
+test('real patterns: the hub comment "no innerHTML", RegExp.exec and reading innerHTML are fine', () => {
+  assert.deepEqual(scanJs('// JS SPEC // HUB - browser app. No framework, no build step, no innerHTML: every bit of text\nconst x = 1;\n'), []);
+  assert.deepEqual(scanJs("const m = /^([^:]+):(\\d+)$/.exec(String(headers?.host ?? '').toLowerCase());\nconst launch = LAUNCH_ROUTE.exec(url.pathname);"), []);
+  assert.deepEqual(scanJs('const read = el.innerHTML;\nif (a.innerHTML === b) {}'), []);
+  assert.deepEqual(scanJs("throw new Error('never call eval() here'); // eval(x)"), []);
 });
 
-test('real patterns: RegExp .exec() calls (Matsumi, Garage, Radar, remote.mjs) are not child_process exec', () => {
-  const src = [
-    "const m = /^([^:]+):(\\d+)$/.exec(String(headers?.host ?? '').toLowerCase());",
-    'const short = /^(\\d+)[:.](\\d{1,2})$/.exec(s);',
-    'const launch = LAUNCH_ROUTE.exec(url.pathname);',
-    "import { execFile } from 'node:child_process';",
-    "execFile('gh', ['auth', 'token'], cb);",
-  ].join('\n');
-  assert.deepEqual(scanJs(src), []);
-});
-
-test('real patterns: the hub tests (regexes naming innerHTML, new Function on its own code) are test files and skipped', () => {
-  const t = "assert.doesNotMatch(text, /innerHTML|outerHTML|insertAdjacentHTML|document\\.write/, f);\nconst GISTS = new Function('plural', 'num', `return ${src}`)(plural, num);";
+test('test exemption: only the top-level tests/ folder', () => {
   assert.equal(isTestPath('tests/widgets.test.mjs'), true);
+  assert.equal(isTestPath('tests/fixtures/x.js'), true);
+  for (const p of ['public/tests/x.js', 'lib/x.test.mjs', 'public/app.test.js', 'lib/fixtures/a.js', 'e2e/x.js', 'spec/x.js']) assert.equal(isTestPath(p), false, p);
+  const t = "assert.doesNotMatch(text, /innerHTML/);\nconst G = new Function('a', `return ${src}`);";
   assert.deepEqual(scanJs(t, { test: true }), []);
-  // Even outside tests, a regex literal that names innerHTML is not an assignment.
-  assert.deepEqual(rules("assert.doesNotMatch(js, /\\.innerHTML|insertAdjacentHTML/);"), []);
-});
-
-test('real patterns: strings and comments mentioning eval/exec never count', () => {
-  assert.deepEqual(scanJs("throw new Error('never call eval() or exec(cmd) here'); // eval(x)"), []);
-  assert.deepEqual(scanJs('/* el.innerHTML = x; */ const ok = true;'), []);
-  assert.deepEqual(scanJs("const read = el.innerHTML;\nif (a.innerHTML === b) {}"), [], 'reading or comparing is not assigning');
 });
 
 // ---------- secrets ----------
@@ -97,136 +78,180 @@ test('secrets: real-looking tokens and private keys fail, without echoing them',
   assert.equal(found.length, 1);
   assert.equal(found[0].severity, 'fail');
   assert.doesNotMatch(found[0].message, new RegExp(tok));
-  const key = ['-----BEGIN', 'OPENSSH PRIVATE KEY-----'].join(' ');
-  assert.equal(scanSecrets(`x\n${key}\nabc`)[0].line, 2);
-  const aws = ['AKIA', 'Q3J7KX2M9P4ZT6WB'].join('');
-  assert.equal(scanSecrets(aws).length, 1);
+  assert.equal(scanSecrets(`x\n${['-----BEGIN', 'OPENSSH PRIVATE KEY-----'].join(' ')}\nabc`)[0].line, 2);
+  assert.equal(scanSecrets(['AKIA', 'Q3J7KX2M9P4ZT6WB'].join('')).length, 1);
 });
 
-test('secrets: placeholders and the family\'s runtime-built fakes do not fail', () => {
-  assert.deepEqual(scanSecrets("redact('ghp_abcdefghijklmnopqrstuvwxyz0123')"), [], 'js-spec-log test value: too short and sequential');
-  assert.deepEqual(scanSecrets("const TOKEN = ['gho', 'TESTtoken0123456789abcdefABCDEF0123'].join('_');"), [], 'radar builds tokens at runtime');
-  assert.deepEqual(scanSecrets(`token: '${['ghp', 'x'.repeat(36)].join('_')}'`), [], 'xxxx placeholder');
-  assert.deepEqual(scanSecrets("password = 'example-password-here'"), []);
+test('secrets: only WHOLE-token placeholders are ignored, not a placeholder word inside a real token', () => {
+  assert.deepEqual(scanSecrets(`token: '${['ghp', 'x'.repeat(36)].join('_')}'`), []);
+  assert.deepEqual(scanSecrets(`t='${['ghp', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_')}'`), [], 'a straight run of the alphabet');
+  // A real token that happens to contain "example" or "abcdef" still fails.
+  const sneaky = ['ghp', 'R8kq2Lexample7vTn4WcYp1HsX9dJf3BgQ6uE'].join('_');
+  assert.equal(scanSecrets(`t='${sneaky}'`).length, 1);
+  const sneaky2 = ['ghp', 'abcdef2LmZ7vTn4WcYp1HsX9dJf3BgQ6uEa0Ni'].join('_');
+  assert.equal(scanSecrets(`t='${sneaky2}'`).length, 1);
+  assert.equal(isPlaceholderBody('aaaaaaaa'), true);
+  assert.equal(isPlaceholderBody('R8kq2LmZ'), false);
+  assert.deepEqual(scanSecrets("password = 'changeme'"), []);
   assert.equal(scanSecrets("apiKey: 'Zq8vN2kLp4Rt7Wx1Yb5Hc'")[0].severity, 'warn');
+  assert.deepEqual(scanSecrets("const TOKEN = ['gho', 'TESTtoken0123456789abcdefABCDEF0123'].join('_');"), [], 'tokens built at runtime never match');
 });
 
 test('secrets: sensitive file names', () => {
   assert.ok(sensitiveFileReason('.env'));
-  assert.ok(sensitiveFileReason('config/.env.production'));
   assert.equal(sensitiveFileReason('.env.example'), null);
   assert.ok(sensitiveFileReason('certs/server.pem'));
-  assert.ok(sensitiveFileReason('id_ed25519'));
   assert.equal(sensitiveFileReason('id_ed25519.pub'), null);
-  assert.equal(sensitiveFileReason('lib/keys.mjs'), null);
 });
 
 // ---------- dependencies and lockfile ----------
 
-test('dependencies: a new one fails unless the PR body allows it; non-registry sources always fail', () => {
-  const base = { name: 'x', dependencies: { a: '^1.0.0' } };
-  const head = { name: 'x', dependencies: { a: '^1.1.0', b: '^2.0.0' } };
-  assert.deepEqual(dependencyFindings(base, head).map((f) => [f.rule, f.severity]), [['new-dependency', 'fail']]);
-  assert.deepEqual(dependencyFindings(base, head, { allow: true }).map((f) => f.severity), ['warn']);
-  const git = { dependencies: { a: '^1.0.0', c: 'github:someone/thing' } };
-  assert.ok(dependencyFindings(base, git, { allow: true }).some((f) => f.rule === 'non-registry-dependency' && f.severity === 'fail'));
+test('dependencies: a new one always fails (override in IDM, not the PR body); npm: aliases and overrides fail', () => {
+  const base = { dependencies: { a: '^1.0.0' } };
+  assert.deepEqual(dependencyFindings(base, { dependencies: { a: '^1.1.0', b: '^2.0.0' } }).map((f) => [f.rule, f.severity]), [['new-dependency', 'fail']]);
+  assert.ok(dependencyFindings(base, { dependencies: { a: 'npm:lodash@^4' } }).some((f) => f.rule === 'non-registry-dependency'));
+  assert.ok(dependencyFindings(base, { dependencies: { a: 'github:someone/thing' } }).some((f) => f.rule === 'non-registry-dependency'));
+  for (const field of ['overrides', 'resolutions', 'bundleDependencies', 'bundledDependencies']) {
+    assert.ok(dependencyFindings({}, { [field]: { x: '1' } }).some((f) => f.rule === 'package-field'), field);
+  }
   assert.deepEqual(dependencyFindings(null, { devDependencies: {} }), []);
 });
 
-test('lockfile: deps without a lockfile fail; a clean lockfile passes; foreign registries fail', () => {
-  const pkg = JSON.stringify({ name: 'x', dependencies: { a: '^1.0.0' } });
+test('lockfile: no deps declared means no packages allowed; entries need resolved+integrity; no link entries', () => {
   const read = (map) => (p) => map[p] ?? null;
-  assert.equal(lockfileFindings({ files: new Set(['package.json']), read: read({ 'package.json': pkg }) })[0].severity, 'fail');
-  const lock = { name: 'x', lockfileVersion: 3, packages: { '': { name: 'x', dependencies: { a: '^1.0.0' } }, 'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz', integrity: 'sha512-abc' } } };
   const files = new Set(['package.json', 'package-lock.json']);
+  const noDeps = JSON.stringify({ name: 'x' });
+  const sneaky = { name: 'x', lockfileVersion: 3, packages: { '': { name: 'x' }, 'node_modules/evil': { version: '1.0.0', resolved: 'https://registry.npmjs.org/evil/-/evil-1.0.0.tgz', integrity: 'sha512-abc' } } };
+  assert.ok(lockfileFindings({ files, read: read({ 'package.json': noDeps, 'package-lock.json': JSON.stringify(sneaky) }) }).some((f) => /declares no dependencies/.test(f.message)));
+  const pkg = JSON.stringify({ name: 'x', dependencies: { a: '^1.0.0' } });
+  const lock = { name: 'x', lockfileVersion: 3, packages: { '': { name: 'x', dependencies: { a: '^1.0.0' } }, 'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz', integrity: 'sha512-abc' } } };
   assert.deepEqual(lockfileFindings({ files, read: read({ 'package.json': pkg, 'package-lock.json': JSON.stringify(lock) }) }), []);
-  lock.packages['node_modules/a'].resolved = 'https://evil.example/a.tgz';
-  assert.ok(lockfileFindings({ files, read: read({ 'package.json': pkg, 'package-lock.json': JSON.stringify(lock) }) }).some((f) => /not https:\/\/registry/.test(f.message)));
-  assert.ok(lockfileFindings({ files: new Set(['package.json', 'yarn.lock']), read: read({ 'package.json': '{}' }) }).some((f) => /npm/.test(f.message)));
-  // The family's repos: package.json with no dependencies and no lockfile.
-  assert.deepEqual(lockfileFindings({ files: new Set(['package.json']), read: read({ 'package.json': '{"name":"js-spec-hub","scripts":{"test":"node --test tests/"}}' }) }), []);
+  const variants = [
+    [{ version: '1.0.0', integrity: 'sha512-abc' }, /no "resolved"/],
+    [{ link: true, resolved: '../a' }, /link entry/],
+    [{ version: '1.0.0', resolved: 'https://evil.example/a.tgz', integrity: 'sha512-abc' }, /not https:\/\/registry/],
+    [{ version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' }, /integrity/],
+  ];
+  for (const [entry, re] of variants) {
+    const l = { ...lock, packages: { ...lock.packages, 'node_modules/a': entry } };
+    assert.ok(lockfileFindings({ files, read: read({ 'package.json': pkg, 'package-lock.json': JSON.stringify(l) }) }).some((f) => re.test(f.message)), String(re));
+  }
+  assert.deepEqual(lockfileFindings({ files: new Set(['package.json']), read: read({ 'package.json': '{"name":"js-spec-hub","scripts":{"test":"node --test tests/"}}' }) }), [], 'the family: no deps, no lockfile');
 });
 
-test('test scripts: test, pretest and posttest changes are spotted', () => {
-  assert.deepEqual(testScriptChanges({ scripts: { test: 'node --test tests/' } }, { scripts: { test: 'node --test tests/' } }), []);
-  assert.deepEqual(testScriptChanges({ scripts: { test: 'node --test tests/' } }, { scripts: { test: 'exit 0' } }), ['test']);
-  assert.deepEqual(testScriptChanges({ scripts: {} }, { scripts: { pretest: 'x' } }), ['pretest']);
+// ---------- self-change ----------
+
+test('self-change: .github/, .npmrc, .gitattributes, deleted tests, reachable scripts and the files they run', () => {
+  const pkg = (test, extra = {}) => ({ scripts: { test, ...extra } });
+  const run = (changes, b = pkg('node --test tests/'), h = b) => selfChangeFindings({ changes, basePkg: b, headPkg: h }).map((f) => f.rule);
+  assert.deepEqual(run([{ path: '.github/workflows/strict-dad.yml' }]), ['workflow-change']);
+  assert.deepEqual(run([{ path: 'x.yml', from: '.github/x.yml' }]), ['workflow-change'], 'renamed out of .github/');
+  assert.deepEqual(run([{ path: '.npmrc' }]), ['npmrc-change']);
+  assert.deepEqual(run([{ path: 'public/.gitattributes' }]), ['gitattributes-change']);
+  assert.deepEqual(run([{ path: 'tests/a.test.mjs', deleted: true }]), ['test-deleted']);
+  assert.deepEqual(run([{ path: 'tests/a.test.mjs' }]), [], 'editing a test is normal');
+  assert.deepEqual(run([], pkg('node --test tests/'), pkg('exit 0')), ['test-script-change']);
+  assert.deepEqual(run([], pkg('npm run unit', { unit: 'node --test' }), pkg('npm run unit', { unit: 'exit 0' })), ['test-script-change']);
+  assert.deepEqual(run([], pkg('x', { pretest: 'a' }), pkg('x', { pretest: 'b' })), ['test-script-change']);
+  assert.deepEqual(run([], pkg('x', { start: 'a' }), pkg('x', { start: 'b' })), [], 'unrelated scripts are fine');
+  assert.deepEqual(run([{ path: 'tools/run.mjs' }], pkg('node tools/run.mjs')), ['test-runner-change']);
+  assert.deepEqual([...reachableScripts(pkg('npm run a && node --run b', { a: 'npm test', b: 'x' }))].sort(), ['a', 'b', 'posttest', 'pretest', 'test']);
 });
 
 test('addedLines: reads -U0 hunks', () => {
-  const d = 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,0 +2,2 @@\n+a\n+b\n@@ -9 +10 @@\n-old\n+new\n';
-  assert.deepEqual([...addedLines(d)], [2, 3, 10]);
+  assert.deepEqual([...addedLines('@@ -1,0 +2,2 @@\n+a\n+b\n@@ -9 +10 @@\n-old\n+new\n')], [2, 3, 10]);
 });
 
 // ---------- whole runs on real git repos ----------
 
 const PKG = JSON.stringify({ name: 'demo', type: 'module', scripts: { test: 'node --test tests/' } }, null, 2);
+const run = (r) => runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
+const check = (res, id) => res.checks.find((c) => c.id === id);
 
 test('runChecks: only lines the PR adds count (old innerHTML is grandfathered)', async (t) => {
-  const r = makeRepo(t,
-    { 'package.json': PKG, 'public/app.js': 'el.innerHTML = old;\nconst a = 1;\n' },
-    { 'public/app.js': 'el.innerHTML = old;\nconst a = 2;\n' });
-  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
-  assert.equal(res.ok, true, JSON.stringify(res.checks.filter((c) => c.status !== 'pass')));
-  const r2 = makeRepo(t,
-    { 'package.json': PKG, 'public/app.js': 'const a = 1;\n' },
-    { 'public/app.js': 'const a = 1;\nel.innerHTML = fresh;\n' });
-  const res2 = await runChecks({ repo: r2.dir, base: r2.base, head: r2.head, shellTools: fakeShellTools() });
+  const r = makeRepo(t, { 'package.json': PKG, 'public/app.js': 'el.innerHTML = old;\nconst a = 1;\n' }, { 'public/app.js': 'el.innerHTML = old;\nconst a = 2;\n' });
+  assert.equal((await run(r)).ok, true);
+  const r2 = makeRepo(t, { 'package.json': PKG, 'public/app.js': 'const a = 1;\n' }, { 'public/app.js': 'const a = 1;\nel.innerHTML = fresh;\n' });
+  const res2 = await run(r2);
   assert.equal(res2.ok, false);
-  const code = res2.checks.find((c) => c.id === 'code');
-  assert.deepEqual(code.findings.map((f) => `${f.file}:${f.line}`), ['public/app.js:2']);
+  assert.deepEqual(check(res2, 'code').findings.map((f) => `${f.file}:${f.line}`), ['public/app.js:2']);
 });
 
-test('runChecks: a .github/ change fails with the "changes its own checks" message', async (t) => {
-  const r = makeRepo(t, { 'package.json': PKG, 'a.js': 'x\n' }, { '.github/workflows/strict-dad.yml': 'name: off\n' });
-  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
+test('runChecks: the .gitattributes "-diff" trick fails twice (self-change, and the code is still seen)', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG, 'public/app.js': 'const a = 1;\n' }, { '.gitattributes': '*.js -diff\n', 'public/app.js': 'const a = 1;\nel.innerHTML = fresh;\n' });
+  const res = await run(r);
   assert.equal(res.ok, false);
   assert.equal(res.selfChange, true);
-  const self = res.checks.find((c) => c.id === 'self');
-  assert.equal(self.status, 'fail');
-  assert.match(self.findings[0].message, new RegExp(SELF_CHECK_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(check(res, 'self').findings[0].rule, 'gitattributes-change');
+  assert.deepEqual(check(res, 'code').findings.map((f) => `${f.file}:${f.line}`), ['public/app.js:2'], 'git diff --text still shows the change');
 });
 
-test('runChecks: changing the npm test script fails too', async (t) => {
-  const r = makeRepo(t, { 'package.json': PKG }, { 'package.json': PKG.replace('node --test tests/', 'node -e 0') });
-  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
+test('runChecks: a NUL byte in a JS file, or a JS file over 2 MB, fails as unreadable (never skipped)', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'public/app.js': 'const a = 1;\u0000\nel.innerHTML = x;\n', 'lib/big.mjs': `// ${'x'.repeat(2 * 1024 * 1024 + 10)}\n` });
+  const res = await run(r);
+  const unread = check(res, 'readable').findings.map((f) => `${f.file}:${f.rule}`).sort();
+  assert.deepEqual(unread, ['lib/big.mjs:unreadable-too-big', 'public/app.js:unreadable-binary']);
+  assert.equal(res.ok, false);
+});
+
+test('runChecks: a binary non-text file is still scanned for secrets, NULs stripped', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'assets/blob.bin': `\u0000\u0001${realLookingGithubToken()}\u0000` });
+  const res = await run(r);
+  assert.equal(check(res, 'readable').status, 'pass');
+  assert.equal(check(res, 'secrets').findings[0].file, 'assets/blob.bin');
+});
+
+test('runChecks: a code file under public/ or lib/ named like a test is NOT exempt', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'public/tests/x.test.js': 'el.innerHTML = 1;\n', 'tests/ok.test.mjs': 'el.innerHTML = 1;\n' });
+  const res = await run(r);
+  assert.deepEqual(check(res, 'code').findings.map((f) => f.file), ['public/tests/x.test.js']);
+});
+
+test('runChecks: more than the file cap fails', async (t) => {
+  const head = {};
+  for (let i = 0; i <= MAX_FILES; i += 1) head[`d/f${i}.txt`] = `${i}\n`;
+  const r = makeRepo(t, { 'package.json': PKG }, head);
+  const res = await run(r);
+  assert.equal(check(res, 'readable').findings[0].rule, 'too-many-files');
+  assert.equal(res.ok, false);
+});
+
+test('runChecks: .github/ change and a test-script change fail with the "changes its own checks" message', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG, 'a.js': 'x\n' }, { '.github/workflows/strict-dad.yml': 'name: off\n', 'package.json': PKG.replace('node --test tests/', 'node -e 0') });
+  const res = await run(r);
   assert.equal(res.selfChange, true);
-  assert.equal(res.checks.find((c) => c.id === 'self').findings[0].rule, 'test-script-change');
+  const self = check(res, 'self');
+  assert.deepEqual(self.findings.map((f) => f.rule).sort(), ['test-script-change', 'workflow-change']);
+  for (const f of self.findings) assert.ok(f.message.includes(SELF_CHECK_MESSAGE));
 });
 
-test('runChecks: new dependency, allowed only by the PR body line', async (t) => {
-  const withDep = JSON.stringify({ ...JSON.parse(PKG), dependencies: { leftpad: '^1.0.0' } });
-  const r = makeRepo(t, { 'package.json': PKG }, { 'package.json': withDep });
-  const blocked = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
-  assert.equal(blocked.checks.find((c) => c.id === 'dependencies').status, 'fail');
-  const allowed = await runChecks({ repo: r.dir, base: r.base, head: r.head, pr: { body: 'Needed for X.\n\nstrict-dad: allow-dependency\n' }, shellTools: fakeShellTools() });
-  assert.equal(allowed.checks.find((c) => c.id === 'dependencies').status, 'warn');
-  assert.equal(allowed.checks.find((c) => c.id === 'lockfile').status, 'fail', 'still needs a lockfile');
+test('runChecks: a new dependency fails even with "strict-dad: allow-dependency" in the description', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'package.json': JSON.stringify({ ...JSON.parse(PKG), dependencies: { leftpad: '^1.0.0' } }) });
+  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, pr: { body: 'strict-dad: allow-dependency' }, shellTools: fakeShellTools() });
+  assert.equal(check(res, 'dependencies').status, 'fail');
 });
 
-test('runChecks: shell scripts get bash -n and shellcheck (fake tools)', async (t) => {
+test('runChecks: shell scripts get bash -n and shellcheck (fake tools); no bash at all is a failure', async (t) => {
   const r = makeRepo(t, { 'package.json': PKG }, { 'install.sh': '#!/usr/bin/env bash\nif then\n', 'tools/run': '#!/bin/sh\necho hi\nrm $UNQUOTED\n' });
-  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
-  const s = res.checks.find((c) => c.id === 'scripts');
-  assert.deepEqual(s.findings.map((f) => `${f.file}:${f.rule}`).sort(), ['install.sh:bash-n', 'tools/run:shellcheck']);
+  const res = await run(r);
+  assert.deepEqual(check(res, 'scripts').findings.map((f) => `${f.file}:${f.rule}`).sort(), ['install.sh:bash-n', 'tools/run:shellcheck']);
+  const noBash = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: { bashN: () => ({ ok: true, missing: true }), shellcheck: () => ({ issues: [] }) } });
+  assert.ok(check(noBash, 'scripts').findings.some((f) => f.rule === 'bash-missing'));
 });
 
 test('runChecks: a secret in a test file still fails; a sensitive file fails', async (t) => {
   const r = makeRepo(t, { 'package.json': PKG }, { 'tests/a.test.mjs': `const t = '${realLookingGithubToken()}';\n`, '.env': 'X=1\n' });
-  const res = await runChecks({ repo: r.dir, base: r.base, head: r.head, shellTools: fakeShellTools() });
-  const sec = res.checks.find((c) => c.id === 'secrets');
-  assert.deepEqual(sec.findings.map((f) => f.file).sort(), ['.env', 'tests/a.test.mjs']);
+  assert.deepEqual(check(await run(r), 'secrets').findings.map((f) => f.file).sort(), ['.env', 'tests/a.test.mjs']);
 });
 
-test('runChecks: refuses base/head that are not SHAs (nothing from the PR reaches git argv unchecked)', async (t) => {
+test('runChecks: refuses base/head that are not SHAs', async (t) => {
   const r = makeRepo(t, { 'a.js': '1\n' }, { 'a.js': '2\n' });
   await assert.rejects(runChecks({ repo: r.dir, base: '--upload-pack=x', head: r.head }), /full commit SHAs/);
 });
 
 test('real bash -n catches a syntax error when bash is available', async (t) => {
   const { defaultShellTools } = await import('../checks/security.mjs');
-  const dir = tmpDir(t);
-  const f = path.join(dir, 'x.sh');
+  const f = path.join(tmpDir(t), 'x.sh');
   fs.writeFileSync(f, 'if then\n');
   const r = defaultShellTools.bashN(f);
   if (r.missing) return t.skip('no bash');
@@ -246,24 +271,21 @@ test('output: step outputs carry only fixed words and numbers; workflow commands
   const dir = tmpDir(t);
   const out = path.join(dir, 'out.txt');
   const sum = path.join(dir, 'sum.md');
-  const ev = path.join(dir, 'event.json');
-  fs.writeFileSync(ev, JSON.stringify({ pull_request: { body: '::set-output name=x::y' } }));
   const lines = [];
   const orig = process.stdout.write.bind(process.stdout);
   process.stdout.write = (s) => { lines.push(String(s)); return true; };
   let code;
-  try { code = await main(['--repo', r.dir, '--base', r.base, '--head', r.head, '--event', ev, '--output', out, '--summary', sum], { GITHUB_ACTIONS: 'true' }); } finally { process.stdout.write = orig; }
+  try { code = await main(['--repo', r.dir, '--base', r.base, '--head', r.head, '--output', out, '--summary', sum], { GITHUB_ACTIONS: 'true' }); } finally { process.stdout.write = orig; }
   assert.equal(code, 1);
   assert.equal(fs.readFileSync(out, 'utf8'), 'result=fail\nfailed=1\nwarned=0\nself-change=no\n');
   const all = lines.join('');
-  assert.match(all, /^::stop-commands::[0-9a-f]{32}\n/);
   const token = /^::stop-commands::([0-9a-f]{32})/.exec(all)[1];
   assert.ok(all.trimEnd().endsWith(`::${token}::`));
-  assert.doesNotMatch(all.split('\n').slice(1, -2).join('\n'), /^::set-output/m, 'a newline in a file name cannot start a workflow command');
+  assert.doesNotMatch(all.split('\n').slice(1, -2).join('\n'), /^::set-output/m);
   assert.doesNotMatch(fs.readFileSync(sum, 'utf8'), /\n::set-output/);
 });
 
-test('safeText strips control characters, backticks and pipes', () => {
+test('safeText strips control characters, backticks and pipes; the summary calls it a speed bump', () => {
   assert.equal(safeText('a\nb`c|d<e>'), 'a?b?c?d?e?');
-  assert.match(renderMarkdown({ ok: true, changedFiles: 0, checks: [] }), /security passed/);
+  assert.match(renderMarkdown({ ok: true, changedFiles: 0, checks: [] }), /speed bump, not a sandbox/);
 });

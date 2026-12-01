@@ -22,6 +22,7 @@ import { checkoutCommit, basicHeader } from './lib/checkout.mjs';
 import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } from './lib/remote.mjs';
 import { demoGitHub, demoRunClaude, demoCheckout } from './lib/demo.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
+import { Ledger, ledgerKey } from './lib/ledger.mjs';
 import crypto from 'node:crypto';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -57,13 +58,46 @@ function readJson(req, max = 16 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let over = false;
     req.on('data', (c) => {
       size += c.length;
-      if (size > max) { reject(Object.assign(new Error('Request too big.'), { status: 413 })); req.destroy(); } else chunks.push(c);
+      if (over) { if (size > max * 8) req.destroy(); return; }
+      if (size > max) { over = true; reject(Object.assign(new Error('Request too big.'), { status: 413 })); } else chunks.push(c);
     });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject(Object.assign(new Error('Not JSON.'), { status: 400 })); } });
-    req.on('error', reject);
+    req.on('end', () => { if (over) return; try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject(Object.assign(new Error('Not JSON.'), { status: 400 })); } });
+    req.on('error', (err) => { if (!over) reject(err); });
   });
+}
+
+const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
+/**
+ * /api/verify for IDM (marker-v2). Strict request types; valid only when the MAC is right, the
+ * fields match the request, and the ledger's final entry for repo|pr|head|base is a pass with no
+ * fail before it. Anything uncertain is { valid: false, reason }. -> { status, body }
+ */
+export function verifyRequest(b, key, ledger) {
+  const bad = { status: 400, body: { valid: false, reason: 'bad-request' } };
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return bad;
+  if (Object.keys(b).some((k) => !VERIFY_KEYS.includes(k))) return bad;
+  if (typeof b.repo !== 'string' || b.repo.length > 200 || !Number.isSafeInteger(b.pr) || b.pr < 1
+    || typeof b.head !== 'string' || !/^[0-9a-f]{40}$/.test(b.head) || typeof b.base !== 'string' || !b.base || b.base.length > 255
+    || typeof b.marker !== 'string') return bad;
+  try {
+    const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base });
+    if (!r.ok) return { status: 200, body: { valid: false, reason: r.reason } };
+    const fields = { verdict: r.verdict, ci: r.ci, wf: r.wf, basesha: r.basesha };
+    const no = (reason) => ({ status: 200, body: { valid: false, reason, ...fields } });
+    if (!ledger) return no('no-ledger');
+    const lk = ledgerKey(r.repo, r.pr, r.head, r.base);
+    const fin = ledger.final(lk);
+    if (!fin) return no('not-in-ledger');
+    if (ledger.hasFail(lk)) return no('ledger-has-fail');
+    if (fin.result !== 'pass' || r.verdict !== 'pass' || r.ci !== 'pass') return no('not-a-pass');
+    if (fin.verdict !== r.verdict || fin.ci !== r.ci || fin.wf !== r.wf || fin.basesha !== r.basesha) return no('ledger-mismatch');
+    return { status: 200, body: { valid: true, ...fields } };
+  } catch {
+    return { status: 200, body: { valid: false, reason: 'error' } };
+  }
 }
 
 export function healthCorsAllowed(origin, remote = REMOTE_OFF) {
@@ -106,7 +140,7 @@ export function createAuth({ readToken = () => readGhToken(), fetchImpl = global
 
 // ---------- HTTP ----------
 
-export function createServer({ auth, reviewer, config, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false }) {
+export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false }) {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://local');
@@ -172,18 +206,20 @@ export function createServer({ auth, reviewer, config, claudeInfo = () => ({}), 
     // For IDM: checks a review comment's signed marker so IDM never has to read the key itself.
     // It only ever verifies; there is no way to get a marker signed through this server.
     if (route === 'verify') {
-      const b = await readJson(req, 128 * 1024);
-      const expect = {};
-      if (typeof b.repo === 'string') expect.repo = b.repo;
-      if (Number.isSafeInteger(b.pr)) expect.pr = b.pr;
-      if (typeof b.sha === 'string') expect.sha = b.sha;
-      const r = verifyMarker(typeof b.body === 'string' ? b.body : '', signingKey(), expect);
-      return send(res, 200, r.ok ? { valid: true, verdict: r.verdict, repo: r.repo, pr: r.pr, sha: r.sha } : { valid: false, reason: r.reason });
+      const r = verifyRequest(await readJson(req, 128 * 1024), signingKey(), ledger);
+      return send(res, r.status, r.body);
     }
     if (route === 'retry') {
       const b = await readJson(req);
-      const ok = reviewer.retry({ name: b.repo, number: b.number, sha: b.sha });
-      return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one.' });
+      const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base });
+      return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one (a signed result is final: clear it from the ledger first).' });
+    }
+    // Jess, on this PC: forget a signed result so the commit is reviewed again. Audited.
+    if (route === 'ledger/clear') {
+      const b = await readJson(req);
+      if (!ledger || typeof b.repo !== 'string' || !Number.isSafeInteger(b.pr) || typeof b.head !== 'string' || !/^[0-9a-f]{40}$/.test(b.head) || typeof b.base !== 'string') return send(res, 400, { error: 'Bad request.' });
+      const ok = ledger.clear(ledgerKey(`Jessplayz2021/${b.repo.replace(/^Jessplayz2021\//i, '')}`, b.pr, b.head, b.base), { who: 'local page' });
+      return send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Nothing in the ledger for that.' });
     }
     return send(res, 404, { error: 'Not found.' });
   }
@@ -203,15 +239,17 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   let reviewer;
   let config;
   let key = null;
+  let ledger;
   const log = baseLog ?? makeLogger(() => [...(auth?.secrets() ?? []), ...(key ? [key.toString('hex')] : [])]);
   if (demo) {
     key = crypto.randomBytes(32); // demo only, never saved
-    config = normalizeConfig({ pollSeconds: 3600 });
+    ledger = new Ledger(null);
+    config = normalizeConfig({ pollSeconds: 3600, missingCiMinutes: 1 });
     const gh = demoGitHub();
     auth = createAuth({ readToken: async () => ({ token: 'demo-token-not-real', ghPath: 'demo' }), makeClient: () => gh });
     await auth.connect();
     reviewer = createReviewer({
-      config, state: new StateStore(null), log,
+      config, state: new StateStore(null), ledger, log,
       deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
     });
   } else {
@@ -223,10 +261,12 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     if (k.error) log.error(`  Signing key: ${k.error}`);
     else if (k.created) log.info(`  Signing key: created ${keyPath()}${k.restricted ? ' (only your Windows user can read it)' : ''}`);
     if (k.warning) log.warn(`  ${k.warning}`);
+    // A ledger that can't be read stops start-up: forgetting a signed fail would be failing open.
+    ledger = new Ledger(path.join(ROOT, 'data', 'ledger.json'));
     auth = createAuth();
     await auth.connect();
     reviewer = createReviewer({
-      config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), log,
+      config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), ledger, log,
       deps: {
         gh: auth.gh, login: auth.login, token: auth.token, key: () => key,
         findClaude: () => findClaude({ override: config.claudePath }),
@@ -242,7 +282,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     return { ...(c.error ? { error: c.error } : { version: c.version }), signingKey: Boolean(key) };
   };
   const remote = demo ? REMOTE_OFF : loadRemote();
-  const server = createServer({ auth, reviewer, config, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo });
+  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo });
   const PORT = port ?? (demo ? DEMO_PORT_DEFAULT : PORT_DEFAULT);
   await new Promise((resolve, reject) => {
     server.once('error', (err) => reject(err.code === 'EADDRINUSE' ? new Error(`Port ${PORT} is busy - Strict Dad is probably already running: http://127.0.0.1:${PORT}`) : err));

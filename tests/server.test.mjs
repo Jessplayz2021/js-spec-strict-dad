@@ -5,6 +5,7 @@ import http from 'node:http';
 import { createServer, start, APP } from '../server.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { makeMarker } from '../lib/marker.mjs';
+import { Ledger, ledgerKey } from '../lib/ledger.mjs';
 import { silentLog } from './helpers.mjs';
 
 function request(port, path, { method = 'GET', headers = {}, body } = {}) {
@@ -68,25 +69,68 @@ test('actions need the app header; strict CSP on the page', async (t) => {
   assert.equal((await request(port, '/../server.mjs')).status, 404);
 });
 
-test('/api/verify: checks a marker for IDM (local, app header), never signs anything', async (t) => {
-  const { port } = await serve(t);
-  const sha = 'c'.repeat(40);
-  const body = `review\n\n${makeMarker({ key: KEY, repo: 'Jessplayz2021/js-spec-hub', pr: 4, sha, verdict: 'pass' })}`;
-  const ok = await request(port, '/api/verify', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { body, repo: 'Jessplayz2021/js-spec-hub', pr: 4, sha } });
-  assert.deepEqual(ok.json, { valid: true, verdict: 'pass', repo: 'Jessplayz2021/js-spec-hub', pr: 4, sha });
-  const tampered = await request(port, '/api/verify', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { body: body.replace('verdict=pass', 'verdict=fail') } });
-  assert.deepEqual(tampered.json, { valid: false, reason: 'bad-mac' });
-  const wrongSha = await request(port, '/api/verify', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { body, sha: 'd'.repeat(40) } });
-  assert.equal(wrongSha.json.reason, 'wrong-sha');
-  assert.equal((await request(port, '/api/verify', { method: 'POST', body: { body } })).status, 403, 'needs the app header');
-  assert.equal((await request(port, '/api/verify', { method: 'GET' })).status, 404);
-  assert.doesNotMatch(ok.text + tampered.text, new RegExp(KEY.toString('hex')));
+const H = 'c'.repeat(40);
+const BS = 'b'.repeat(40);
+const WF = 'e'.repeat(40);
+const F = { repo: 'Jessplayz2021/js-spec-hub', pr: 4, head: H, base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', wf: WF };
+const LK = ledgerKey(F.repo, 4, H, 'main');
+const req = (marker, over = {}) => ({ repo: F.repo, pr: 4, head: H, base: 'main', marker, ...over });
+const post = (port, body, headers = { 'X-Strict-Dad': '1' }) => request(port, '/api/verify', { method: 'POST', headers, body });
+
+test('/api/verify v2: valid only with a good MAC, matching fields and a ledger pass', async (t) => {
+  const ledger = new Ledger(null);
+  const { port } = await serve(t, { ledger });
+  const marker = `review\n\n${makeMarker({ key: KEY, ...F })}`;
+  assert.deepEqual((await post(port, req(marker))).json, { valid: false, reason: 'not-in-ledger', verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }, 'a correct marker the reviewer never recorded');
+  ledger.record(LK, { verdict: 'pass', ci: 'pass', wf: WF, basesha: BS });
+  const ok = await post(port, req(marker));
+  assert.deepEqual(ok.json, { valid: true, verdict: 'pass', ci: 'pass', wf: WF, basesha: BS });
+  assert.equal((await post(port, req(marker.replace('verdict=pass', 'verdict=fail')))).json.reason, 'bad-mac');
+  assert.equal((await post(port, req(marker, { head: 'd'.repeat(40) }))).json.reason, 'wrong-head');
+  assert.equal((await post(port, req(marker, { base: 'release' }))).json.reason, 'wrong-base');
+  assert.equal((await post(port, req(marker, { pr: 5 }))).json.reason, 'wrong-pr');
+  assert.equal((await post(port, req(`${marker}\n${marker}`))).json.reason, 'duplicate-marker');
+  assert.equal((await post(port, req('no marker'))).json.reason, 'no-marker');
+  assert.doesNotMatch(ok.text, new RegExp(KEY.toString('hex')));
 });
 
-test('/api/verify with no key loaded says so', async (t) => {
-  const { port } = await serve(t, { signingKey: () => null });
-  const r = await request(port, '/api/verify', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { body: 'x' } });
-  assert.deepEqual(r.json, { valid: false, reason: 'no-key' });
+test('/api/verify v2: a signed fail anywhere in the ledger history, or a mismatch, is never valid', async (t) => {
+  const ledger = new Ledger(null);
+  const { port } = await serve(t, { ledger });
+  ledger.entries[LK] = [{ result: 'fail', verdict: 'fail', ci: 'pass', wf: WF, basesha: BS }, { result: 'pass', verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }];
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-has-fail');
+  ledger.entries[LK] = [{ result: 'pass', verdict: 'pass', ci: 'pass', wf: 'f'.repeat(40), basesha: BS }];
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-mismatch');
+  ledger.entries[LK] = [{ result: 'fail', verdict: 'fail', ci: 'fail', wf: 'none', basesha: BS }];
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F, verdict: 'fail', ci: 'fail', wf: 'none' })))).json.valid, false, 'a signed fail marker is never valid');
+});
+
+test('/api/verify v2: strict request types, 400 otherwise; 413 when too big; header and method guards', async (t) => {
+  const { port } = await serve(t, { ledger: new Ledger(null) });
+  const m = makeMarker({ key: KEY, ...F });
+  for (const bad of [{}, req(m, { pr: '4' }), req(m, { pr: 4.5 }), req(m, { head: 'abc' }), req(m, { head: H.toUpperCase() }), req(m, { base: '' }), req(m, { base: 5 }), req(m, { repo: 7 }), req(42), { ...req(m), extra: 1 }, [req(m)]]) {
+    const r = await post(port, bad);
+    assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 80));
+    assert.equal(r.json.valid, false);
+  }
+  const huge = await post(port, req(`${'x'.repeat(200 * 1024)}${m}`));
+  assert.equal(huge.status, 413);
+  assert.equal((await post(port, req(m), {})).status, 403, 'needs the app header');
+  assert.equal((await request(port, '/api/verify', { method: 'GET' })).status, 404);
+});
+
+test('/api/verify with no key loaded says so (valid:false)', async (t) => {
+  const { port } = await serve(t, { signingKey: () => null, ledger: new Ledger(null) });
+  assert.deepEqual((await post(port, req('x'))).json, { valid: false, reason: 'no-key' });
+});
+
+test('/api/ledger/clear: local, header, audited by the ledger', async (t) => {
+  const ledger = new Ledger(null);
+  ledger.record(LK, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS });
+  const { port } = await serve(t, { ledger });
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', body: { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' } })).status, 403);
+  assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: { 'X-Strict-Dad': '1' }, body: { repo: 'js-spec-hub', pr: 4, head: H, base: 'main' } })).status, 200);
+  assert.equal(ledger.has(LK), false);
 });
 
 test('actions are refused over the tailnet (remote), even with the header', async (t) => {

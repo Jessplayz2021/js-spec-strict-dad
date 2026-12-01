@@ -5,12 +5,15 @@
 // this private repo. So the checker that runs is always the one in js-spec-strict-dad at the ref
 // the caller named, never a file from the pull request.
 //
-// It only READS the pull request: git plumbing (no hooks, no external diff or textconv drivers),
-// `bash -n` and shellcheck, which parse shell scripts without running them. It never installs or
-// runs anything from the PR.
+// It is a SPEED BUMP, not a sandbox: cheap pattern rules that catch the obvious and the lazy.
+// Someone determined can write code these rules don't see; the AI review and Jess are the other
+// two layers. What it does promise is to fail closed: a file it can't read as text, a diff it
+// can't see, or too many files is a failure, never a silent skip.
 //
-//   node security.mjs --repo <dir> --base <sha> --head <sha> [--event <file>] [--summary <file>]
-//                     [--output <file>] [--json <file>]
+// It only READS the pull request: git plumbing (always --text, no external diff or textconv
+// drivers), `bash -n` and shellcheck, which parse shell scripts without running them.
+//
+//   node security.mjs --repo <dir> --base <sha> --head <sha> [--summary <file>] [--output <file>] [--json <file>]
 //   node security.mjs --repo <dir> --all          every line of every tracked file counts as new
 //
 // Only lines the PR adds or changes are judged, so old code is grandfathered until someone
@@ -23,12 +26,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const ALLOW_DEPENDENCY_LINE = /^[ \t>*-]*strict-dad:[ \t]*allow-dependency\b/im;
 // A PR that changes what judges it can't pass on its own: only Jess can wave it through, in IDM.
 export const SELF_CHECK_MESSAGE = "changes its own checks - needs Jess's explicit override in IDM";
 export const TEST_SCRIPTS = Object.freeze(['test', 'pretest', 'posttest']);
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_FILES = 3000;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_FILES = 3000;
 const MAX_FINDINGS_PER_CHECK = 200;
 
 // ---------------------------------------------------------------- file kinds
@@ -36,11 +38,14 @@ const MAX_FINDINGS_PER_CHECK = 200;
 const JS_EXT = /\.(?:m?js|cjs|jsx|mts|cts|ts|tsx)$/i;
 const SH_EXT = /\.(?:sh|bash)$/i;
 const SH_SHEBANG = /^#![^\n]*\b(?:ba|da|k)?sh\b/;
-// Test code may legitimately mention innerHTML in a regex or build a Function to load a page's
-// own code (the hub does both), so the code-pattern rules skip it. Secrets rules don't.
-export function isTestPath(p) {
-  return /(?:^|\/)(?:tests?|__tests__|specs?|fixtures?|e2e)\//i.test(p) || /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(p);
-}
+// Files that must be readable as text. One of these with a NUL byte or over 2 MB is a failure:
+// that's how a PR would hide code from a text scanner.
+export const TEXT_EXT = /(?:\.(?:m?js|cjs|jsx|mts|cts|ts|tsx|json|md|txt|html?|css|svg|sh|bash|ya?ml|toml|ini|cfg|conf|env|bat|cmd|ps1|py|xml|csv|lock)|(?:^|\/)(?:\.gitattributes|\.gitignore|\.npmrc|\.env[^/]*|Dockerfile|Makefile|LICENSE|README))$/i;
+
+// Only the top-level tests/ folder is test code. The hub's tests mention innerHTML in a regex and
+// build a Function from its own page code, so the code-pattern rules skip tests/. Nothing under
+// public/ or lib/ is ever exempt, whatever it's called. Secrets rules apply everywhere.
+export const isTestPath = (p) => /^tests\//.test(p);
 export const isJsPath = (p) => JS_EXT.test(p);
 
 // ---------------------------------------------------------------- tiny JS lexer
@@ -48,41 +53,38 @@ export const isJsPath = (p) => JS_EXT.test(p);
 const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
 
 /**
- * The same source with every comment, string, template-literal text and regex literal body
- * replaced by spaces (quotes, slashes and newlines stay, so offsets and line numbers match).
- * What's left is code, which is what the pattern rules look at: a comment saying "no innerHTML"
- * or a regex that tests for it is never a finding.
+ * Lexes just enough JavaScript to tell code from comments, strings and regex literals.
+ * -> { text, problems } where `text` is the source with every comment and regex body (and, unless
+ * keepStrings, every string and template text) replaced by spaces; offsets and newlines stay.
+ * `problems` lists offsets where the lexer got confused (an unterminated regex literal), which
+ * the checker reports: confusing the lexer is a way to hide code.
  */
-export function blankJs(src) {
+export function lexJs(src, { keepStrings = false } = {}) {
   const out = src.split('');
+  const problems = [];
   const n = src.length;
   const blank = (i) => { if (out[i] !== '\n' && out[i] !== '\r') out[i] = ' '; };
-  // Each frame is code; `tpl` frames sit between a template's text and its ${ } expression.
-  const stack = [{ kind: 'code', depth: 0 }];
-  let prevSig = ''; // last significant code character
+  const blankStr = (i) => { if (!keepStrings) blank(i); };
+  const stack = [{ depth: 0 }];
+  let prevSig = '';
   let prevWord = '';
   let i = 0;
   const regexAllowed = () => prevSig === '' || '(,=:[!&|?{};+-*%<>~^'.includes(prevSig) || (/[A-Za-z_$]/.test(prevSig) && REGEX_AFTER_WORD.has(prevWord));
   const readTemplate = () => {
-    // i is just after a backtick, or just after the } that closed a ${ }
     while (i < n) {
       const c = src[i];
-      if (c === '\\') { blank(i); if (i + 1 < n) blank(i + 1); i += 2; continue; }
-      if (c === '`') { i += 1; prevSig = '`'; prevWord = ''; return 'closed'; }
-      if (c === '$' && src[i + 1] === '{') { i += 2; stack.push({ kind: 'code', depth: 0, tpl: true }); prevSig = '{'; prevWord = ''; return 'expr'; }
-      blank(i);
+      if (c === '\\') { blankStr(i); if (i + 1 < n) blankStr(i + 1); i += 2; continue; }
+      if (c === '`') { i += 1; prevSig = '`'; prevWord = ''; return; }
+      if (c === '$' && src[i + 1] === '{') { i += 2; stack.push({ depth: 0, tpl: true }); prevSig = '{'; prevWord = ''; return; }
+      blankStr(i);
       i += 1;
     }
-    return 'eof';
   };
   while (i < n) {
     const c = src[i];
     const d = src[i + 1];
     const frame = stack[stack.length - 1];
-    if (c === '/' && d === '/') {
-      while (i < n && src[i] !== '\n') { blank(i); i += 1; }
-      continue;
-    }
+    if (c === '/' && d === '/') { while (i < n && src[i] !== '\n') { blank(i); i += 1; } continue; }
     if (c === '/' && d === '*') {
       const end = src.indexOf('*/', i + 2);
       const stop = end === -1 ? n : end + 2;
@@ -93,51 +95,45 @@ export function blankJs(src) {
     if (c === '"' || c === "'") {
       i += 1;
       while (i < n && src[i] !== c && src[i] !== '\n') {
-        if (src[i] === '\\') { blank(i); i += 1; }
-        if (i < n) blank(i);
+        if (src[i] === '\\') { blankStr(i); i += 1; }
+        if (i < n) blankStr(i);
         i += 1;
       }
       i += 1;
       prevSig = c; prevWord = '';
       continue;
     }
-    if (c === '`') {
-      i += 1;
-      readTemplate();
-      continue;
-    }
+    if (c === '`') { i += 1; readTemplate(); continue; }
     if (c === '/' && regexAllowed()) {
+      const start = i;
       i += 1;
       let inClass = false;
+      let closed = false;
       while (i < n && src[i] !== '\n') {
         const r = src[i];
-        if (r === '\\') { blank(i); i += 1; if (i < n) blank(i); i += 1; continue; }
+        if (r === '\\') { blank(i); i += 1; if (i < n && src[i] !== '\n') blank(i); i += 1; continue; }
         if (r === '[') inClass = true;
         else if (r === ']') inClass = false;
-        else if (r === '/' && !inClass) break;
+        else if (r === '/' && !inClass) { closed = true; break; }
         blank(i);
         i += 1;
       }
-      i += 1; // closing slash
-      while (i < n && /[a-z]/i.test(src[i])) i += 1; // flags
-      prevSig = ')'; prevWord = ''; // a regex literal is a value: a / after it divides
+      if (!closed) problems.push(start);
+      i += 1;
+      while (i < n && /[a-z]/i.test(src[i])) i += 1;
+      prevSig = ')'; prevWord = '';
       continue;
     }
     if (c === '{') { frame.depth += 1; prevSig = c; prevWord = ''; i += 1; continue; }
     if (c === '}') {
-      if (frame.depth === 0 && frame.tpl) {
-        stack.pop();
-        i += 1;
-        readTemplate();
-        continue;
-      }
+      if (frame.depth === 0 && frame.tpl) { stack.pop(); i += 1; readTemplate(); continue; }
       if (frame.depth > 0) frame.depth -= 1;
       prevSig = c; prevWord = ''; i += 1;
       continue;
     }
-    if (/[A-Za-z_$0-9]/.test(c)) {
+    if (/[A-Za-z_$0-9\\]/.test(c)) {
       let j = i;
-      while (j < n && /[A-Za-z_$0-9]/.test(src[j])) j += 1;
+      while (j < n && /[A-Za-z_$0-9\\]/.test(src[j])) j += 1;
       prevWord = src.slice(i, j);
       prevSig = src[j - 1];
       i = j;
@@ -146,28 +142,41 @@ export function blankJs(src) {
     if (!/\s/.test(c)) { prevSig = c; prevWord = ''; }
     i += 1;
   }
-  return out.join('');
+  return { text: out.join(''), problems };
 }
+
+/** The source with comments, strings, template text and regex bodies blanked (code only). */
+export const blankJs = (src) => lexJs(src).text;
 
 // ---------------------------------------------------------------- rules
 
 const SECRET_RULES = [
-  { id: 'github-token', label: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{36,251}\b/g },
-  { id: 'github-pat', label: 'GitHub fine-grained token', re: /\bgithub_pat_[A-Za-z0-9_]{50,255}\b/g },
-  { id: 'aws-key', label: 'AWS access key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { id: 'github-token', label: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{36,251}\b/g, prefix: /^gh[pousr]_/ },
+  { id: 'github-pat', label: 'GitHub fine-grained token', re: /\bgithub_pat_[A-Za-z0-9_]{50,255}\b/g, prefix: /^github_pat_/ },
+  { id: 'aws-key', label: 'AWS access key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, prefix: /^(?:AKIA|ASIA)/ },
   { id: 'private-key', label: 'private key', re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g, always: true },
-  { id: 'slack-token', label: 'Slack token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g },
-  { id: 'anthropic-key', label: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
-  { id: 'openai-key', label: 'OpenAI API key', re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{40,}/g },
-  { id: 'google-key', label: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { id: 'stripe-key', label: 'Stripe live key', re: /\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b/g },
-  { id: 'npm-token', label: 'npm token', re: /\bnpm_[A-Za-z0-9]{36}\b/g },
+  { id: 'slack-token', label: 'Slack token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g, prefix: /^xox[a-z]-/ },
+  { id: 'anthropic-key', label: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g, prefix: /^sk-ant-/ },
+  { id: 'openai-key', label: 'OpenAI API key', re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{40,}/g, prefix: /^sk-(?:proj-|svcacct-|admin-)?/ },
+  { id: 'google-key', label: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g, prefix: /^AIza/ },
+  { id: 'stripe-key', label: 'Stripe live key', re: /\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b/g, prefix: /^(?:sk|rk)_live_/ },
+  { id: 'npm-token', label: 'npm token', re: /\bnpm_[A-Za-z0-9]{36}\b/g, prefix: /^npm_/ },
 ];
-// "password = 'hunter2hunter2'" style. Noisy, so it only warns.
 const SECRET_ASSIGNMENT = /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\b["']?\s*[:=]\s*["']([^"'\s$<>{}]{16,})["']/gi;
-// Obvious placeholders and test values: the family builds fake tokens at runtime, but a doc or a
-// fixture may still spell one out.
-const PLACEHOLDER = /example|sample|fake|dummy|placeholder|redacted|changeme|your[_-]?|x{6}|abcdef|012345|(.)\1{5}/i;
+const SEQUENCE = 'abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789';
+
+/**
+ * Is the WHOLE token body a placeholder? One repeated character, only x/X/*, or a straight run of
+ * the alphabet. A placeholder-looking word inside an otherwise random token doesn't count.
+ */
+export function isPlaceholderBody(body) {
+  const b = String(body);
+  if (!b) return true;
+  if (/^(.)\1*$/.test(b) || /^[xX*._-]+$/.test(b)) return true;
+  const lower = b.toLowerCase().replace(/[_-]/g, '');
+  return lower.length >= 8 && SEQUENCE.includes(lower);
+}
+const PLACEHOLDER_VALUE = /^(?:example|sample|changeme|placeholder|redacted|dummy|fake|your[-_a-z]*|<[^>]*>)$/i;
 
 const SENSITIVE_FILES = [
   { re: /(?:^|\/)\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?$/i, why: 'an environment file (.env) usually holds secrets' },
@@ -176,90 +185,84 @@ const SENSITIVE_FILES = [
   { re: /(?:^|\/)(?:\.netrc|_netrc|\.git-credentials|credentials\.json|\.pgpass)$/i, why: 'a credentials file' },
 ];
 
-const DOM_RULES = [
-  { id: 'inner-html', re: /\.\s*(?:innerHTML|outerHTML)\s*\+?=(?!=)/g, msg: 'assigns innerHTML/outerHTML. Build the DOM with createElement/textContent instead.' },
+// Rules run on `code` (comments, strings, regex bodies blanked) unless `on: 'strings'`, which runs
+// on the text with only comments and regex bodies blanked, for things that hide in a string key.
+const CODE_RULES = [
+  { id: 'inner-html', re: /\.\s*(?:innerHTML|outerHTML)\s*(?:\+|\?\?|\|\||&&)?=(?!=)/g, msg: 'assigns innerHTML/outerHTML. Build the DOM with createElement/textContent instead.' },
+  { id: 'inner-html', on: 'strings', re: /\[\s*(["'`])(?:innerHTML|outerHTML|insertAdjacentHTML)\1\s*\]/g, msg: 'reaches innerHTML/outerHTML/insertAdjacentHTML through a string key.' },
   { id: 'insert-adjacent-html', re: /\binsertAdjacentHTML\s*\(/g, msg: 'uses insertAdjacentHTML. Build the DOM with createElement/textContent instead.' },
   { id: 'document-write', re: /\bdocument\s*\.\s*write(?:ln)?\s*\(/g, msg: 'uses document.write.' },
   { id: 'eval', re: /(?<![.\w$])eval\s*\(/g, msg: 'calls eval().' },
+  { id: 'eval', re: /\(\s*0\s*,\s*eval\s*\)|[=:,(]\s*eval\b(?!\s*\()/g, msg: 'takes a reference to eval (indirect eval).' },
+  { id: 'eval', on: 'strings', re: /\b(?:window|globalThis|self|global)\s*(?:\.\s*(?:eval|Function)\b|\[\s*(["'`])(?:eval|Function)\1\s*\])/g, msg: 'reaches eval/Function through the global object.' },
   { id: 'new-function', re: /(?<![.\w$])Function\s*\(/g, msg: 'builds code with Function()/new Function().' },
+  { id: 'new-function', on: 'strings', re: /\.\s*constructor\s*\(|\[\s*(["'`])constructor\1\s*\]/g, msg: 'calls a .constructor (a way to reach Function).' },
   { id: 'string-timer', re: /\b(?:setTimeout|setInterval)\s*\(\s*["'`]/g, msg: 'passes a string to setTimeout/setInterval (that is eval).' },
   { id: 'vm-run', re: /\bvm\s*\.\s*(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\(|\bnew\s+vm\s*\.\s*Script\s*\(/g, msg: 'runs code through node:vm.' },
+  { id: 'unicode-escape', re: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/g, msg: 'uses a \\u escape in code (outside a string): that only hides an identifier.' },
 ];
-const SHELL_OPTION = /\bshell\s*:\s*(?:true\b|["'`])/g;
-const SHELL_BINARY = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'`](?:cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|bash|sh)["'`]/gi;
+const SHELL_RULES = [
+  { id: 'shell-option', re: /\bshell\s*:(?!\s*false\b)/g, msg: 'sets a child-process shell option. Use execFile/spawn with an argument list and shell: false.' },
+  { id: 'shell-option', re: /\.\s*shell\s*=(?!=)/g, msg: 'sets .shell on an options object.' },
+  { id: 'shell-option', on: 'strings', re: /\[\s*(["'`])shell\1\s*\]\s*=(?!=)/g, msg: 'sets ["shell"] on an options object.' },
+  { id: 'child-process', on: 'strings', re: /child_process/g, msg: 'uses child_process. Every command it runs needs a close look (execFile with an argument list, never a shell).' },
+  { id: 'child-process', re: /\bcreateRequire\b/g, msg: 'uses createRequire (a way to load modules such as child_process without an import).' },
+  { id: 'exec', re: /(?<![.\w$])(?:exec|execSync)\s*\(/g, msg: 'calls exec/execSync, which run a string through a shell.' },
+  { id: 'shell-binary', on: 'strings', re: /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'`](?:cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|bash|sh)["'`]/gi, msg: 'starts a shell (cmd/powershell/bash) as a program. Make sure no untrusted text reaches its arguments.', severity: 'warn' },
+];
+const SHELL_IDS = new Set(SHELL_RULES.map((r) => r.id));
 
 // ---------------------------------------------------------------- helpers
 
-const lineOf = (text, index) => {
-  let line = 1;
-  for (let k = text.indexOf('\n'); k !== -1 && k < index; k = text.indexOf('\n', k + 1)) line += 1;
-  return line;
+const lineStarts = (text) => {
+  const starts = [0];
+  for (let k = text.indexOf('\n'); k !== -1; k = text.indexOf('\n', k + 1)) starts.push(k + 1);
+  return starts;
 };
-const isCodeAt = (orig, blanked, index) => orig[index] === blanked[index] && !/\s/.test(blanked[index]);
-
-/** The names a file binds to child_process's exec/execSync, and the names it gives the module. */
-export function childProcessBindings(orig, blanked) {
-  const fns = new Set();
-  const modules = new Set();
-  const MOD = String.raw`["'](?:node:)?child_process["']`;
-  const named = new RegExp(String.raw`import\s*\{([^}]*)\}\s*from\s*${MOD}`, 'g');
-  const required = new RegExp(String.raw`(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*${MOD}\s*\)`, 'g');
-  const nsImport = new RegExp(String.raw`import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s*${MOD}`, 'g');
-  const nsRequire = new RegExp(String.raw`(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*${MOD}\s*\)`, 'g');
-  const add = (list, isImport) => {
-    for (const part of list.split(',')) {
-      const m = (isImport ? /^\s*(exec|execSync)\s*(?:as\s+([A-Za-z_$][\w$]*))?\s*$/ : /^\s*(exec|execSync)\s*(?::\s*([A-Za-z_$][\w$]*))?\s*$/).exec(part);
-      if (m) fns.add(m[2] || m[1]);
-    }
-  };
-  for (const m of orig.matchAll(named)) if (isCodeAt(orig, blanked, m.index)) add(m[1], true);
-  for (const m of orig.matchAll(required)) if (isCodeAt(orig, blanked, m.index)) add(m[1], false);
-  for (const m of orig.matchAll(nsImport)) if (isCodeAt(orig, blanked, m.index)) modules.add(m[1]);
-  for (const m of orig.matchAll(nsRequire)) if (isCodeAt(orig, blanked, m.index)) modules.add(m[1]);
-  return { fns, modules };
-}
-
-const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/** Pattern findings for one JS file: [{ line, rule, message, severity }]. */
-export function scanJs(orig, { test = false } = {}) {
-  const blanked = blankJs(orig);
-  const found = [];
-  const push = (index, rule, message, severity = 'fail') => found.push({ line: lineOf(orig, index), rule, message, severity });
-  if (!test) {
-    for (const r of DOM_RULES) for (const m of blanked.matchAll(r.re)) push(m.index, r.id, r.msg);
-    for (const m of blanked.matchAll(SHELL_OPTION)) push(m.index, 'shell-true', 'runs a child process through a shell (shell: ...). Use execFile/spawn with an argument list and no shell.');
-    for (const m of orig.matchAll(SHELL_BINARY)) if (isCodeAt(orig, blanked, m.index)) push(m.index, 'shell-binary', 'starts a shell (cmd/powershell/bash) as a program. Make sure no untrusted text reaches its arguments.', 'warn');
-    const { fns, modules } = childProcessBindings(orig, blanked);
-    const execMsg = "uses child_process exec/execSync, which always runs a string through a shell. Use execFile/spawn with an argument list.";
-    if (fns.size) {
-      const call = new RegExp(String.raw`(?<![.\w$])(?:${[...fns].map(escapeRe).join('|')})\s*\(`, 'g');
-      for (const m of blanked.matchAll(call)) push(m.index, 'exec', execMsg);
-      const imp = /\b(?:import|require)\b[^;\n]*child_process/g;
-      for (const m of orig.matchAll(imp)) if (isCodeAt(orig, blanked, m.index) && /\bexec(?:Sync)?\b/.test(blanked.slice(m.index, m.index + m[0].length))) push(m.index, 'exec', execMsg);
-    }
-    if (modules.size) {
-      const call = new RegExp(String.raw`(?<![.\w$])(?:${[...modules].map(escapeRe).join('|')})\s*\.\s*exec(?:Sync)?\s*\(`, 'g');
-      for (const m of blanked.matchAll(call)) push(m.index, 'exec', execMsg);
-    }
-    const direct = /require\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*\.\s*exec(?:Sync)?\b/g;
-    for (const m of orig.matchAll(direct)) if (isCodeAt(orig, blanked, m.index)) push(m.index, 'exec', execMsg);
+const lineAt = (starts, index) => {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= index) lo = mid; else hi = mid - 1;
   }
-  return found;
+  return lo + 1;
+};
+
+/** Pattern findings for one JS file: [{ line, rule, message, severity }], one per rule per line. */
+export function scanJs(orig, { test = false } = {}) {
+  if (test) return [];
+  const code = lexJs(orig);
+  const withStrings = lexJs(orig, { keepStrings: true }).text;
+  const starts = lineStarts(orig);
+  const found = new Map();
+  const push = (index, rule, message, severity = 'fail') => {
+    const line = lineAt(starts, index);
+    const k = `${line}:${rule}`;
+    if (!found.has(k)) found.set(k, { line, rule, message, severity });
+  };
+  for (const r of [...CODE_RULES, ...SHELL_RULES]) {
+    const text = r.on === 'strings' ? withStrings : code.text;
+    for (const m of text.matchAll(r.re)) push(m.index, r.id, r.msg, r.severity);
+  }
+  for (const p of code.problems) push(p, 'lexer', 'has a / the checker reads as an unterminated regex literal. Rewrite the line so it parses plainly (code that confuses the checker is treated as hiding something).');
+  return [...found.values()].sort((a, b) => a.line - b.line);
 }
+export const isShellRule = (id) => SHELL_IDS.has(id);
 
 /** Secret findings for one text file: [{ line, rule, message, severity }]. Never echoes the secret. */
 export function scanSecrets(text) {
   const found = [];
+  const starts = lineStarts(text);
   for (const r of SECRET_RULES) {
     for (const m of text.matchAll(r.re)) {
-      if (!r.always && PLACEHOLDER.test(m[0])) continue;
-      found.push({ line: lineOf(text, m.index), rule: r.id, message: `looks like a real ${r.label}. Remove it from the PR and rotate it: it is in the branch history now.`, severity: 'fail' });
+      if (!r.always && isPlaceholderBody(m[0].replace(r.prefix, ''))) continue;
+      found.push({ line: lineAt(starts, m.index), rule: r.id, message: `looks like a real ${r.label}. Remove it from the PR and rotate it: it is in the branch history now.`, severity: 'fail' });
     }
   }
   for (const m of text.matchAll(SECRET_ASSIGNMENT)) {
-    if (PLACEHOLDER.test(m[1]) || /^(?:process\.env|env\.)/.test(m[1])) continue;
-    found.push({ line: lineOf(text, m.index), rule: 'secret-assignment', message: 'a hard-coded password/secret/key value. Read it from config or the environment instead.', severity: 'warn' });
+    if (PLACEHOLDER_VALUE.test(m[1]) || isPlaceholderBody(m[1])) continue;
+    found.push({ line: lineAt(starts, m.index), rule: 'secret-assignment', message: 'a hard-coded password/secret/key value. Read it from config or the environment instead.', severity: 'warn' });
   }
   return found;
 }
@@ -272,8 +275,8 @@ export function sensitiveFileReason(p) {
 // ---------------------------------------------------------------- package.json and lockfile
 
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
-// Specs that skip the registry: git, URLs, local paths, GitHub shorthand (user/repo).
-const NON_REGISTRY_SPEC = /^(?:git\+|git:|github:|gitlab:|bitbucket:|gist:|https?:|file:|link:|portal:|workspace:)|^\.{0,2}[/\\]|^~\/|^[\w.-]+\/[\w.-]+(?:#.*)?$/i;
+// Specs that skip the registry: git, URLs, local paths, GitHub shorthand, npm: aliases.
+const NON_REGISTRY_SPEC = /^(?:git\+|git:|github:|gitlab:|bitbucket:|gist:|https?:|file:|link:|portal:|workspace:|npm:)|^\.{0,2}[/\\]|^~\/|^[\w.-]+\/[\w.-]+(?:#.*)?$/i;
 
 const depMap = (pkg) => {
   const out = {};
@@ -284,24 +287,25 @@ const depMap = (pkg) => {
   }
   return out;
 };
-const hasDeps = (pkg) => Object.keys(depMap(pkg)).some((k) => !k.startsWith('peerDependencies:'));
+const hasDeps = (pkg) => Object.keys(depMap(pkg)).length > 0;
 
-/** New dependency names and non-registry specs between two package.json objects (either may be null). */
-export function dependencyFindings(basePkg, headPkg, { allow = false } = {}) {
+/**
+ * New dependency names and risky package.json fields. JS Spec apps have no dependencies, so a
+ * new one always fails here; if it's really wanted, Jess overrides it in IDM (a line in the PR
+ * description would be self-service, so it no longer counts).
+ */
+export function dependencyFindings(basePkg, headPkg) {
   const found = [];
-  const before = depMap(basePkg);
-  const after = depMap(headPkg);
-  const beforeNames = new Set(Object.keys(before).map((k) => k.split(':').slice(1).join(':')));
-  for (const [key, spec] of Object.entries(after)) {
+  const before = new Set(Object.keys(depMap(basePkg)).map((k) => k.split(':').slice(1).join(':')));
+  for (const [key, spec] of Object.entries(depMap(headPkg))) {
     const [field, ...rest] = key.split(':');
     const name = rest.join(':');
-    if (NON_REGISTRY_SPEC.test(spec.trim())) {
-      found.push({ file: 'package.json', line: 0, rule: 'non-registry-dependency', message: `${field} "${name}" comes from "${spec}", not the npm registry (git/url/file sources skip the lockfile's integrity check). Not allowed, even with allow-dependency.`, severity: 'fail' });
-    }
-    if (!beforeNames.has(name)) {
-      found.push(allow
-        ? { file: 'package.json', line: 0, rule: 'new-dependency', message: `adds ${field} "${name}" (allowed by "strict-dad: allow-dependency" in the PR description).`, severity: 'warn' }
-        : { file: 'package.json', line: 0, rule: 'new-dependency', message: `adds ${field} "${name}". JS Spec apps have zero dependencies; if this one is really needed, put a line "strict-dad: allow-dependency" in the PR description.`, severity: 'fail' });
+    if (NON_REGISTRY_SPEC.test(spec.trim())) found.push({ file: 'package.json', line: 0, rule: 'non-registry-dependency', message: `${field} "${name}" comes from "${spec}", not a plain npm registry version.`, severity: 'fail' });
+    if (!before.has(name)) found.push({ file: 'package.json', line: 0, rule: 'new-dependency', message: `adds ${field} "${name}". JS Spec apps have zero dependencies; if this one is really needed, Jess overrides it in IDM.`, severity: 'fail' });
+  }
+  for (const f of ['overrides', 'resolutions', 'bundleDependencies', 'bundledDependencies']) {
+    if (headPkg && headPkg[f] !== undefined && JSON.stringify(headPkg[f]) !== JSON.stringify(basePkg ? basePkg[f] : undefined)) {
+      found.push({ file: 'package.json', line: 0, rule: 'package-field', message: `sets "${f}", which changes what npm installs.`, severity: 'fail' });
     }
   }
   return found;
@@ -321,7 +325,8 @@ export function lockfileFindings({ files, read, changed = new Set() }) {
   }
   const lockText = files.has('package-lock.json') ? read('package-lock.json') : null;
   if (lockText === null) {
-    if (pkg && hasDeps(pkg)) fail('package.json', 'package.json has dependencies but there is no package-lock.json. Commit the lockfile so installs are pinned.');
+    if (files.has('package-lock.json')) fail('package-lock.json', 'package-lock.json could not be read as text.');
+    else if (pkg && hasDeps(pkg)) fail('package.json', 'package.json has dependencies but there is no package-lock.json. Commit the lockfile so installs are pinned.');
     return found;
   }
   if (!pkg) { fail('package-lock.json', 'package-lock.json without a package.json.'); return found; }
@@ -333,20 +338,80 @@ export function lockfileFindings({ files, read, changed = new Set() }) {
   if (!root) fail('package-lock.json', 'the lockfile has no root package entry: regenerate it with npm install.');
   else {
     for (const f of DEP_FIELDS) {
-      const a = JSON.stringify(Object.entries(pkg[f] || {}).sort());
-      const b = JSON.stringify(Object.entries(root[f] || {}).sort());
-      if (a !== b) fail('package-lock.json', `the lockfile's ${f} don't match package.json: run npm install and commit both.`);
+      if (JSON.stringify(Object.entries(pkg[f] || {}).sort()) !== JSON.stringify(Object.entries(root[f] || {}).sort())) fail('package-lock.json', `the lockfile's ${f} don't match package.json: run npm install and commit both.`);
     }
   }
-  for (const [where, entry] of Object.entries(lock.packages || {})) {
-    if (where === '' || !entry || typeof entry !== 'object' || entry.link) continue;
-    if (typeof entry.resolved === 'string' && !entry.resolved.startsWith('https://registry.npmjs.org/')) fail('package-lock.json', `${where} resolves to ${entry.resolved.slice(0, 120)}, not https://registry.npmjs.org/.`);
-    if (typeof entry.resolved === 'string' && !(typeof entry.integrity === 'string' && /^sha512-/.test(entry.integrity))) fail('package-lock.json', `${where} has no sha512 integrity hash.`);
+  const entries = Object.entries(lock.packages || {}).filter(([where]) => where !== '');
+  if (!hasDeps(pkg) && (entries.length || Object.keys(lock.dependencies || {}).length)) {
+    fail('package-lock.json', `package.json declares no dependencies, but the lockfile pins ${entries.length} package(s). npm ci would install them.`);
+  }
+  for (const [where, entry] of entries) {
+    if (!entry || typeof entry !== 'object') { fail('package-lock.json', `${where} is not a valid entry.`); continue; }
+    if (entry.link) { fail('package-lock.json', `${where} is a link entry (points at a local folder).`); continue; }
+    if (typeof entry.resolved !== 'string') { fail('package-lock.json', `${where} has no "resolved" URL.`); continue; }
+    if (!entry.resolved.startsWith('https://registry.npmjs.org/')) fail('package-lock.json', `${where} resolves to ${entry.resolved.slice(0, 120)}, not https://registry.npmjs.org/.`);
+    if (!(typeof entry.integrity === 'string' && /^sha512-/.test(entry.integrity))) fail('package-lock.json', `${where} has no sha512 integrity hash.`);
   }
   if (changed.has('package-lock.json') && !changed.has('package.json')) {
     found.push({ file: 'package-lock.json', line: 0, rule: 'lockfile', message: 'the lockfile changed but package.json did not. Fine for an npm update, but say so in the PR.', severity: 'warn' });
   }
   return found;
+}
+
+// ---------------------------------------------------------------- changes to the checks themselves
+
+/** npm scripts reachable from test/pretest/posttest (following `npm run x`, `npm test`, `node --run x`). */
+export function reachableScripts(pkg) {
+  const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+  const seen = new Set();
+  const todo = [...TEST_SCRIPTS];
+  while (todo.length) {
+    const name = todo.pop();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    for (const pre of ['pre', 'post']) if (Object.hasOwn(scripts, `${pre}${name}`)) todo.push(`${pre}${name}`);
+    const text = typeof scripts[name] === 'string' ? scripts[name] : '';
+    for (const m of text.matchAll(/\b(?:npm|pnpm|yarn)\s+(?:run(?:-script)?\s+)?([\w:.-]+)|\bnode\s+--run\s+([\w:.-]+)/g)) {
+      const target = m[1] || m[2];
+      if (target === 'test' || target === 't') todo.push('test');
+      else if (m[0].includes('run') || m[2]) todo.push(target);
+    }
+  }
+  return seen;
+}
+
+/** Files the reachable test scripts name directly (node tools/x.mjs, bash run.sh). */
+export function scriptFiles(pkg) {
+  const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+  const out = new Set();
+  for (const name of reachableScripts(pkg)) {
+    const text = typeof scripts[name] === 'string' ? scripts[name] : '';
+    for (const m of text.matchAll(/(?:^|[\s"'=])\.?\/?([\w./-]+\.(?:m?js|cjs|ts|sh|ps1|bat|cmd))\b/g)) out.add(m[1].replace(/^\.\//, ''));
+  }
+  return out;
+}
+
+/**
+ * Everything a PR changes about its own checks. `changes` = [{ path, from?, deleted }].
+ * -> [{ file, rule, message }]
+ */
+export function selfChangeFindings({ changes, basePkg, headPkg }) {
+  const out = [];
+  const add = (file, rule, what) => out.push({ file, line: 0, rule, message: `${what}: ${SELF_CHECK_MESSAGE}.`, severity: 'fail' });
+  const touched = (p) => changes.some((c) => c.path === p || c.from === p);
+  for (const c of changes) {
+    for (const p of [c.path, c.from].filter(Boolean)) {
+      if (/^\.github\//.test(p)) { add(p, 'workflow-change', 'changes .github/'); break; }
+      if (/(?:^|\/)\.npmrc$/.test(p)) { add(p, 'npmrc-change', 'changes .npmrc'); break; }
+      if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
+    }
+    if (c.deleted && isTestPath(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
+  }
+  const get = (pkg, k) => (pkg && pkg.scripts && typeof pkg.scripts[k] === 'string' ? pkg.scripts[k] : null);
+  const names = new Set([...reachableScripts(basePkg), ...reachableScripts(headPkg)]);
+  for (const k of names) if (get(basePkg, k) !== get(headPkg, k)) add('package.json', 'test-script-change', `changes the "${k}" npm script`);
+  for (const f of new Set([...scriptFiles(basePkg), ...scriptFiles(headPkg)])) if (touched(f)) add(f, 'test-runner-change', 'changes a file the npm test scripts run');
+  return out;
 }
 
 // ---------------------------------------------------------------- git
@@ -364,6 +429,8 @@ function git(repo, args, { allowFail = false, maxBuffer = 64 * 1024 * 1024 } = {
 }
 
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+// --text: a .gitattributes "-diff" or "binary" line must never hide a file's changes.
+const DIFF = ['diff', '--text', '--no-ext-diff', '--no-textconv', '--no-color'];
 
 /** Parses `git diff -U0` output for one file into the set of head line numbers it adds. */
 export function addedLines(diffText) {
@@ -373,44 +440,51 @@ export function addedLines(diffText) {
     const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(raw);
     if (h) { next = Number(h[1]); continue; }
     if (next === 0) continue;
-    if (raw.startsWith('+') && !raw.startsWith('+++')) { lines.add(next); next += 1; }
-    else if (raw.startsWith(' ')) next += 1;
+    if (raw.startsWith('+') && !raw.startsWith('+++')) { lines.add(next); next += 1; } else if (raw.startsWith(' ')) next += 1;
   }
   return lines;
 }
 
-/** What the PR changes: [{ path, status, added: Set<line> | 'all' }] plus the head file list and a reader. */
+/**
+ * Reads one blob. -> { text } or { problem: 'binary' | 'too-big' | 'missing', text? }
+ * For a 'binary' blob, `text` still holds the content with NUL bytes removed, for the secrets scan.
+ */
+function readBlob(repo, ref, p) {
+  const buf = git(repo, ['cat-file', 'blob', `${ref}:${p}`], { allowFail: true });
+  if (!buf) return { problem: 'missing' };
+  if (buf.length > MAX_FILE_BYTES) return { problem: 'too-big' };
+  if (buf.includes(0)) return { problem: 'binary', text: buf.toString('latin1').replace(/\0/g, '') };
+  return { text: buf.toString('utf8') };
+}
+
+/** What the PR changes: [{ path, from?, status, deleted, added: Set<line> | 'all' }] plus the head file list and a reader. */
 export function collectChanges({ repo, base, head, all = false }) {
   const headRef = all ? 'HEAD' : head;
   const tracked = git(repo, ['ls-tree', '-r', '-z', '--name-only', headRef]).toString('utf8').split('\0').filter(Boolean);
   const files = new Set(tracked);
-  const read = (p, ref = headRef) => {
-    const buf = git(repo, ['cat-file', 'blob', `${ref}:${p}`], { allowFail: true });
-    if (!buf) return null;
-    if (buf.length > MAX_FILE_BYTES || buf.subarray(0, 8000).includes(0)) return null;
-    return buf.toString('utf8');
-  };
+  const blob = (p, ref = headRef) => readBlob(repo, ref, p);
+  const read = (p, ref = headRef) => { const b = blob(p, ref); return b.problem ? null : b.text; };
   let changes;
   let mergeBase = null;
   if (all) {
-    changes = tracked.map((p) => ({ path: p, status: 'A', added: 'all' }));
+    changes = tracked.map((p) => ({ path: p, status: 'A', deleted: false, added: 'all' }));
   } else {
     if (!SHA.test(base) || !SHA.test(head)) throw new Error('--base and --head must be full commit SHAs.');
     mergeBase = git(repo, ['merge-base', base, head]).toString('utf8').trim();
-    const raw = git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--name-status', '-z', '-M', `${mergeBase}`, head]).toString('utf8').split('\0');
+    const raw = git(repo, [...DIFF, '--name-status', '-z', '-M', mergeBase, head]).toString('utf8').split('\0');
     changes = [];
     for (let k = 0; k < raw.length && raw[k];) {
       const status = raw[k][0];
-      if (status === 'R' || status === 'C') { changes.push({ path: raw[k + 2], from: raw[k + 1], status }); k += 3; } else { changes.push({ path: raw[k + 1], status }); k += 2; }
+      if (status === 'R' || status === 'C') { changes.push({ path: raw[k + 2], from: raw[k + 1], status, deleted: false }); k += 3; } else { changes.push({ path: raw[k + 1], status, deleted: status === 'D' }); k += 2; }
     }
     for (const c of changes) {
-      if (c.status === 'D') continue;
+      if (c.deleted) continue;
       if (c.status === 'A') { c.added = 'all'; continue; }
-      const d = git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', '-M', mergeBase, head, '--', c.path], { allowFail: true });
+      const d = git(repo, [...DIFF, '-U0', '-M', mergeBase, head, '--', ...(c.from ? [c.from] : []), c.path], { allowFail: true });
       c.added = d ? addedLines(d.toString('utf8')) : 'all';
     }
   }
-  return { changes, files, read, mergeBase, headRef };
+  return { changes, files, read, blob, mergeBase, headRef };
 }
 
 // ---------------------------------------------------------------- shell scripts
@@ -449,42 +523,31 @@ export const defaultShellTools = {
   },
 };
 
-// ---------------------------------------------------------------- changes to the checks themselves
-
-/** The .github/ paths a PR touches (renames count from either side). */
-export const githubChanges = (changes) => changes.filter((c) => /^\.github\//.test(c.path) || (c.from && /^\.github\//.test(c.from)));
-
-/** The npm test scripts (test, pretest, posttest) whose text differs between two package.json objects. */
-export function testScriptChanges(basePkg, headPkg) {
-  const get = (pkg, k) => (pkg && pkg.scripts && typeof pkg.scripts[k] === 'string' ? pkg.scripts[k] : null);
-  return TEST_SCRIPTS.filter((k) => get(basePkg, k) !== get(headPkg, k));
-}
-
 // ---------------------------------------------------------------- the run
 
 const CHECKS = [
+  ['readable', 'Every changed file could be checked'],
   ['secrets', 'No secrets'],
   ['code', 'No innerHTML / eval / new Function in app code'],
-  ['shell', 'No shell: true or exec() with string commands'],
-  ['dependencies', 'No new npm dependencies without allow-dependency'],
+  ['shell', 'No shell options, child_process or exec()'],
+  ['dependencies', 'No new npm dependencies'],
   ['lockfile', 'Lockfile sanity'],
   ['scripts', 'Shell scripts: bash -n and shellcheck'],
-  ['self', 'Changes to its own checks (.github/, npm test script)'],
+  ['self', 'Changes to its own checks (.github/, .npmrc, .gitattributes, npm test scripts)'],
 ];
 
-/**
- * Runs every check. Returns { ok, checks: [{ id, title, status, findings }] }.
- * `pr` = { body } (optional).
- */
-export async function runChecks({ repo, base, head, all = false, pr = {}, shellTools = defaultShellTools }) {
-  const { changes, files, read, mergeBase } = collectChanges({ repo, base, head, all });
+/** Runs every check. Returns { ok, checks: [{ id, title, status, findings, notes }], changedFiles, selfChange }. */
+export async function runChecks({ repo, base, head, all = false, shellTools = defaultShellTools }) {
+  const { changes, files, read, blob, mergeBase } = collectChanges({ repo, base, head, all });
   const results = Object.fromEntries(CHECKS.map(([id, title]) => [id, { id, title, status: 'pass', findings: [], notes: [] }]));
   const add = (id, f) => {
     const r = results[id];
     if (r.findings.length < MAX_FINDINGS_PER_CHECK) r.findings.push(f);
   };
-  const live = changes.filter((c) => c.status !== 'D').slice(0, MAX_FILES);
-  if (changes.length > MAX_FILES) results.secrets.notes.push(`Only the first ${MAX_FILES} changed files were read.`);
+  if (changes.length > MAX_FILES) {
+    add('readable', { file: '(all)', line: 0, rule: 'too-many-files', message: `the PR changes ${changes.length} files; Strict Dad checks at most ${MAX_FILES}. Split it.`, severity: 'fail' });
+  }
+  const live = changes.filter((c) => !c.deleted).slice(0, MAX_FILES);
   const changedPaths = new Set(changes.map((c) => c.path));
   const counts = (c, line) => c.added === 'all' || c.added.has(line);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-dad-sh-'));
@@ -492,22 +555,32 @@ export async function runChecks({ repo, base, head, all = false, pr = {}, shellT
     for (const c of live) {
       const why = sensitiveFileReason(c.path);
       if (why) add('secrets', { file: c.path, line: 0, rule: 'sensitive-file', message: `adds ${why}. Keep it out of git (add it to .gitignore).`, severity: 'fail' });
-      const text = read(c.path);
-      if (text === null) continue;
+      const b = blob(c.path);
+      if (b.problem) {
+        const textual = TEXT_EXT.test(c.path) || isJsPath(c.path) || SH_EXT.test(c.path);
+        if (b.problem === 'missing' || textual) {
+          add('readable', { file: c.path, line: 0, rule: `unreadable-${b.problem}`, message: b.problem === 'too-big' ? 'is over 2 MB, so it can\'t be checked.' : b.problem === 'binary' ? 'is a text or code file but contains NUL bytes, so it can\'t be checked as text.' : 'could not be read.', severity: 'fail' });
+          continue;
+        }
+        if (b.problem === 'too-big') { results.readable.notes.push(`${c.path}: binary file over 2 MB, not scanned for secrets.`); continue; }
+        for (const f of scanSecrets(b.text)) add('secrets', { file: c.path, ...f, line: 0 });
+        continue;
+      }
+      const text = b.text;
       for (const f of scanSecrets(text)) if (counts(c, f.line)) add('secrets', { file: c.path, ...f });
-      if (c.path === '.npmrc' && /_authToken\s*=\s*(?!\$\{)\S/.test(text)) add('secrets', { file: c.path, line: 0, rule: 'npmrc-token', message: '.npmrc holds an auth token.', severity: 'fail' });
+      if (/(?:^|\/)\.npmrc$/.test(c.path) && /_authToken\s*=\s*(?!\$\{)\S/.test(text)) add('secrets', { file: c.path, line: 0, rule: 'npmrc-token', message: '.npmrc holds an auth token.', severity: 'fail' });
       if (isJsPath(c.path)) {
         for (const f of scanJs(text, { test: isTestPath(c.path) })) {
           if (!counts(c, f.line)) continue;
-          add(f.rule === 'exec' || f.rule === 'shell-true' || f.rule === 'shell-binary' ? 'shell' : 'code', { file: c.path, ...f });
+          add(isShellRule(f.rule) ? 'shell' : 'code', { file: c.path, ...f });
         }
       }
       if (SH_EXT.test(c.path) || SH_SHEBANG.test(text.slice(0, 200))) {
         const copy = path.join(tmp, `${crypto.randomUUID()}${SH_EXT.test(c.path) ? path.extname(c.path) : '.sh'}`);
         fs.writeFileSync(copy, text);
-        const b = shellTools.bashN(copy);
-        if (b.missing) results.scripts.notes.push('bash was not found, so bash -n was skipped.');
-        else if (!b.ok) add('scripts', { file: c.path, line: Number((/line (\d+)/.exec(b.output || '') || [])[1] || 0), rule: 'bash-n', message: `bash -n: ${String(b.output || 'syntax error').split('\n')[0].replace(/^.*?: line \d+: /, '').slice(0, 200)}`, severity: 'fail' });
+        const r = shellTools.bashN(copy);
+        if (r.missing) add('scripts', { file: c.path, line: 0, rule: 'bash-missing', message: 'bash was not found, so the script could not be checked.', severity: 'fail' });
+        else if (!r.ok) add('scripts', { file: c.path, line: Number((/line (\d+)/.exec(r.output || '') || [])[1] || 0), rule: 'bash-n', message: `bash -n: ${String(r.output || 'syntax error').split('\n')[0].replace(/^.*?: line \d+: /, '').slice(0, 200)}`, severity: 'fail' });
         const s = shellTools.shellcheck(copy);
         if (s.missing) { if (!results.scripts.notes.includes('shellcheck was not found, so it was skipped.')) results.scripts.notes.push('shellcheck was not found, so it was skipped.'); } else {
           for (const i of s.issues) add('scripts', { file: c.path, line: i.line, rule: 'shellcheck', message: `shellcheck ${i.level}: ${i.message.slice(0, 200)}`, severity: 'fail' });
@@ -518,23 +591,12 @@ export async function runChecks({ repo, base, head, all = false, pr = {}, shellT
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  // Dependencies: package.json at the merge base vs head.
   const parse = (t) => { try { return t === null ? null : JSON.parse(t); } catch { return null; } };
   const headPkg = files.has('package.json') ? parse(read('package.json')) : null;
   const basePkg = all || !mergeBase ? null : parse(read('package.json', mergeBase));
-  if (all) {
-    for (const f of dependencyFindings(headPkg, headPkg)) add('dependencies', f);
-  } else {
-    for (const f of dependencyFindings(basePkg, headPkg, { allow: ALLOW_DEPENDENCY_LINE.test(String(pr.body || '')) })) add('dependencies', f);
-  }
+  for (const f of dependencyFindings(all ? headPkg : basePkg, headPkg)) add('dependencies', f);
   for (const f of lockfileFindings({ files, read, changed: changedPaths })) add('lockfile', f);
-
-  // Changes to what judges the PR: .github/ (workflows, including the Strict Dad caller) and
-  // the npm test scripts. Always a failure; Jess overrides it in IDM if the change is wanted.
-  if (!all) {
-    for (const c of githubChanges(changes)) add('self', { file: c.path, line: 0, rule: 'workflow-change', message: `changes .github/: ${SELF_CHECK_MESSAGE}.`, severity: 'fail' });
-    for (const k of testScriptChanges(basePkg, headPkg)) add('self', { file: 'package.json', line: 0, rule: 'test-script-change', message: `changes the "${k}" script: ${SELF_CHECK_MESSAGE}.`, severity: 'fail' });
-  }
+  if (!all) for (const f of selfChangeFindings({ changes, basePkg, headPkg })) add('self', f);
 
   for (const r of Object.values(results)) {
     r.status = r.findings.some((f) => f.severity === 'fail') ? 'fail' : r.findings.length ? 'warn' : 'pass';
@@ -547,12 +609,12 @@ export async function runChecks({ repo, base, head, all = false, pr = {}, shellT
 
 // Anything from the PR (paths, messages quoting it) is printed through this: no control
 // characters, no newlines, no backticks or pipes, so it can't break the report's markdown.
-const UNSAFE = new RegExp('[\u0000-\u001f\u007f\u2028\u2029`|<>]', 'g');
+const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f${String.fromCharCode(0x2028, 0x2029)}\`|<>]`, 'g');
 export const safeText = (s, max = 200) => String(s).replace(UNSAFE, '?').slice(0, max);
 
 export function renderMarkdown(result) {
   const icon = { pass: 'PASS', warn: 'WARN', fail: 'FAIL' };
-  const lines = [`## Strict Dad: security ${result.ok ? 'passed' : 'FAILED'}`, '', `${result.changedFiles} changed file(s) checked.`, '', '| Check | Result |', '| --- | --- |'];
+  const lines = [`## Strict Dad: security ${result.ok ? 'passed' : 'FAILED'}`, '', `${result.changedFiles} changed file(s) checked. These checks are a speed bump, not a sandbox.`, '', '| Check | Result |', '| --- | --- |'];
   for (const c of result.checks) lines.push(`| ${c.title} | ${icon[c.status]} |`);
   for (const c of result.checks) {
     if (!c.findings.length && !c.notes.length) continue;
@@ -586,17 +648,13 @@ function parseArgs(argv) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const opts = parseArgs(argv);
   const repo = path.resolve(opts.repo || '.');
-  let event = {};
-  if (opts.event) { try { event = JSON.parse(fs.readFileSync(opts.event, 'utf8')); } catch { event = {}; } }
-  const p = event.pull_request || {};
-  const pr = { body: typeof p.body === 'string' ? p.body : '' };
   // Stop GitHub Actions from reading workflow commands (::set-output and friends) out of
   // anything printed below: file names and messages come from the PR.
   const stop = crypto.randomBytes(16).toString('hex');
   if (env.GITHUB_ACTIONS === 'true') process.stdout.write(`::stop-commands::${stop}\n`);
   let result;
   try {
-    result = await runChecks({ repo, base: opts.base, head: opts.head, all: Boolean(opts.all), pr });
+    result = await runChecks({ repo, base: opts.base, head: opts.head, all: Boolean(opts.all) });
   } catch (err) {
     process.stdout.write(`Strict Dad security could not run: ${safeText(err.message, 400)}\n`);
     if (env.GITHUB_ACTIONS === 'true') process.stdout.write(`::${stop}::\n`);

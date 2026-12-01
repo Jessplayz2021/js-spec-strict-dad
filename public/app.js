@@ -51,16 +51,22 @@ function render(s) {
   q.replaceChildren();
   if (!s.queue.length) q.append(el('li', { class: 'muted', text: 'Empty.' }));
   for (const j of s.queue) q.append(el('li', {}, prLink(j.repo, j.number), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''}`));
+  for (const w of s.waiting ?? []) {
+    const [repo, num, head] = String(w.key).split('|');
+    q.append(el('li', { class: 'muted', text: `waiting: ${repo} #${num} ${short(head)} - ${w.reason}` }));
+  }
 
   const body = $('#recent');
   body.replaceChildren();
   if (!s.recent.length) body.append(el('tr', {}, el('td', { colspan: '6', class: 'muted', text: 'No reviews yet.' })));
   for (const r of s.recent) {
-    const counts = r.counts ? ['critical', 'high', 'medium', 'low'].filter((k) => r.counts[k]).map((k) => `${r.counts[k]} ${k}`).join(', ') || 'none' : r.reason ?? '';
+    const signed = r.verdict ? `AI ${r.verdict}, CI ${r.ci}` : '';
+    const counts = [signed, r.reason ?? ''].filter(Boolean).join(' - ');
     const result = el('span', { class: `tag ${r.state}`, text: r.state });
     const link = r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Review' }) : '';
-    const retry = el('button', { type: 'button', class: 'small-btn', text: 'Retry' });
-    retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, sha: r.sha }); refresh(); });
+    // Retry only makes sense after an error: a signed pass or fail is final (the server refuses).
+    const retry = r.state === 'error' ? el('button', { type: 'button', class: 'small-btn', text: 'Retry' }) : '';
+    if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base }); refresh(); });
     body.append(el('tr', {},
       el('td', {}, prLink(r.repo, r.number)),
       el('td', { class: 'mono', text: short(r.sha) }),

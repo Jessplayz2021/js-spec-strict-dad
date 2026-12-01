@@ -85,17 +85,24 @@ test('prompt: the nonce only appears outside the untrusted block, and the block 
   assert.match(parts[0], /untrusted data from the PR author/);
   assert.match(p, /\.github\/.*npm|\.github\//);
   assert.match(p, /needs Jess's explicit override in IDM/);
-  assert.doesNotMatch(p, /must not weaken tests or checks/);
-  assert.match(buildPrompt({ repo: 'r', number: 1, headSha: 'a'.repeat(40), diff: '', nonce: n, agent: true }), /must not weaken tests or checks/);
+  assert.match(parts[0], /Rule for every PR: it must not weaken tests or checks/, 'the rule applies to every PR, outside the fence');
+  assert.ok(parts[1].includes('Base branch: main') && !parts[0].includes('Base branch'), 'the base name is PR-controlled: inside the fence');
+  assert.throws(() => buildPrompt({ repo: 'r', number: 1, headSha: 'not-a-sha', diff: '', nonce: n }), /Bad prompt inputs/);
 });
 
-test('md: model text cannot @mention, add HTML, images, links or leak tokens', () => {
-  const s = md(`@Jessplayz2021 <img src=x> ![a](https://evil/x) [b](https://evil) ${FAKE_TOKEN} <!-- strict-dad:v1 -->`);
+test('md: model text cannot @mention, add HTML, images, links, headings or rules, or leak tokens', () => {
+  const s = md(`@Jessplayz2021 <img src=x> ![a](https://evil/x) [b](https://evil) www.evil.example ${FAKE_TOKEN} <!-- strict-dad:v2 -->`);
   assert.doesNotMatch(s, /@Jessplayz2021/);
   assert.doesNotMatch(s, /<img|<!--/);
-  assert.doesNotMatch(s, /!\[a\]\(/);
-  assert.doesNotMatch(s, /\]\(https/);
+  assert.doesNotMatch(s, /(?<!\\)\[/, 'every [ is escaped');
+  assert.doesNotMatch(s, /(?<!\\)\]/, 'every ] is escaped');
+  assert.doesNotMatch(s, /https:\/\//, 'bare URLs are broken');
+  assert.doesNotMatch(s, /www\.evil/);
   assert.ok(!s.includes(FAKE_TOKEN));
+  const m = md('# Strict Dad: review passed\n---\n***\nok', { multiline: true });
+  assert.doesNotMatch(m, /^#/m);
+  assert.doesNotMatch(m, /^---/m);
+  assert.doesNotMatch(m, /^\*\*\*/m);
 });
 
 test('renderReview: findings ranked by severity with file:line, status text', () => {
@@ -105,9 +112,10 @@ test('renderReview: findings ranked by severity with file:line, status text', ()
     { severity: 'critical', file: 'b.mjs', line: 9, title: 'critical one' },
     { severity: 'medium', file: 'c.mjs', line: 4, title: 'medium one' },
   ] }), n);
-  const text = renderReview({ result: r, sha: 'b'.repeat(40), agent: true });
+  const text = renderReview({ result: r, sha: 'b'.repeat(40), ci: { pass: false, reason: 'the Strict Dad workflow is still running' } });
   assert.ok(text.indexOf('critical one') < text.indexOf('medium one') && text.indexOf('medium one') < text.indexOf('low one'));
   assert.match(text, /`b\.mjs:9`/);
-  assert.match(text, /from an agent/);
+  assert.match(text, /CI: \*\*fail\*\*/);
+  assert.match(text, /still running/);
   assert.equal(statusDescription(r), 'Failed: 1 critical, 1 medium');
 });

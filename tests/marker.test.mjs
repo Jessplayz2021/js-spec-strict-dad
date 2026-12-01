@@ -4,54 +4,106 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath } from '../lib/marker.mjs';
+import { Ledger, ledgerKey } from '../lib/ledger.mjs';
 import { tmpDir } from './helpers.mjs';
 
 const key = crypto.randomBytes(32);
-const fields = { repo: 'Jessplayz2021/js-spec-hub', pr: 12, sha: 'c'.repeat(40), verdict: 'pass' };
-const body = (m) => `## Strict Dad: AI review passed\n\nAll good.\n\n${m}`;
+const H = 'c'.repeat(40);
+const BS = 'b'.repeat(40);
+const WF = 'e'.repeat(40);
+const fields = { repo: 'Jessplayz2021/js-spec-hub', pr: 12, head: H, base: 'main', basesha: BS, verdict: 'pass', ci: 'pass', wf: WF };
+const expect = { repo: 'Jessplayz2021/js-spec-hub', pr: 12, head: H, base: 'main' };
+const body = (m) => `## Strict Dad: review passed\n\nAll good.\n\n${m}`;
 
-test('marker: exact format, and it verifies', () => {
+test('marker v2: exact format and MAC payload, repo lowercased, and it verifies', () => {
   const m = makeMarker({ key, ...fields });
-  assert.match(m, /^<!-- strict-dad:v1 repo=Jessplayz2021\/js-spec-hub pr=12 sha=c{40} verdict=pass mac=[0-9a-f]{64} -->$/);
-  const mac = crypto.createHmac('sha256', key).update(`v1|Jessplayz2021/js-spec-hub|12|${'c'.repeat(40)}|pass`).digest('hex');
-  assert.ok(m.endsWith(`mac=${mac} -->`), 'mac = HMAC-SHA256(key, "v1|repo|pr|sha|verdict")');
-  assert.equal(macFor(key, fields), mac);
-  assert.deepEqual(verifyMarker(body(m), key, { repo: fields.repo, pr: 12, sha: fields.sha }), { ok: true, ...fields });
+  assert.match(m, /^<!-- strict-dad:v2 repo=jessplayz2021\/js-spec-hub pr=12 head=c{40} base=main basesha=b{40} verdict=pass ci=pass wf=e{40} mac=[0-9a-f]{64} -->$/);
+  const mac = crypto.createHmac('sha256', key).update(`v2|jessplayz2021/js-spec-hub|12|${H}|main|${BS}|pass|pass|${WF}`).digest('hex');
+  assert.ok(m.endsWith(`mac=${mac} -->`));
+  assert.equal(macFor(key, { ...fields, repo: 'jessplayz2021/js-spec-hub' }), mac);
+  const v = verifyMarker(body(m), key, expect);
+  assert.deepEqual(v, { ok: true, ...fields, repo: 'jessplayz2021/js-spec-hub' });
+  assert.equal(verifyMarker(m, key, { ...expect, repo: 'JESSPLAYZ2021/JS-SPEC-HUB' }).ok, true, 'repo compare is case-insensitive');
 });
 
-test('marker: tampered sha, verdict, pr, repo or mac fail', () => {
+test('marker v2: any tampered field breaks the MAC', () => {
   const m = makeMarker({ key, ...fields });
-  assert.equal(verifyMarker(body(m.replace('verdict=pass', 'verdict=fail')), key).reason, 'bad-mac');
-  assert.equal(verifyMarker(body(m.replace(`sha=${'c'.repeat(40)}`, `sha=${'d'.repeat(40)}`)), key).reason, 'bad-mac');
-  assert.equal(verifyMarker(body(m.replace('pr=12', 'pr=13')), key).reason, 'bad-mac');
-  assert.equal(verifyMarker(body(m.replace('js-spec-hub', 'js-spec-tune')), key).reason, 'bad-mac');
+  const swaps = [
+    ['verdict=pass', 'verdict=fail'], ['ci=pass', 'ci=fail'], [`wf=${WF}`, `wf=${'f'.repeat(40)}`], [`basesha=${BS}`, `basesha=${'a'.repeat(40)}`],
+    [`head=${H}`, `head=${'d'.repeat(40)}`], ['base=main', 'base=dev'], ['pr=12', 'pr=13'], ['js-spec-hub', 'js-spec-tune'],
+  ];
+  for (const [a, b] of swaps) {
+    const e = { ...expect };
+    if (a.startsWith('head=')) e.head = 'd'.repeat(40);
+    if (a.startsWith('base=')) e.base = 'dev';
+    if (a.startsWith('pr=')) e.pr = 13;
+    if (a === 'js-spec-hub') e.repo = 'Jessplayz2021/js-spec-tune';
+    assert.equal(verifyMarker(m.replace(a, b), key, e).reason, 'bad-mac', a);
+  }
   const mac = /mac=([0-9a-f]{64})/.exec(m)[1];
-  const flipped = mac.slice(0, -1) + (mac.endsWith('0') ? '1' : '0');
-  assert.equal(verifyMarker(body(m.replace(mac, flipped)), key).reason, 'bad-mac');
-  assert.equal(verifyMarker(body(m), crypto.randomBytes(32)).reason, 'bad-mac', 'a different key');
+  assert.equal(verifyMarker(m.replace(mac, mac.slice(0, -1) + (mac.endsWith('0') ? '1' : '0')), key, expect).reason, 'bad-mac');
+  assert.equal(verifyMarker(m, crypto.randomBytes(32), expect).reason, 'bad-mac', 'another key');
 });
 
-test('marker: right signature but for another commit or PR is refused by expect', () => {
+test('marker v2: a good signature for another head, base, PR or repo is refused', () => {
   const m = makeMarker({ key, ...fields });
-  assert.equal(verifyMarker(body(m), key, { sha: 'e'.repeat(40) }).reason, 'wrong-sha');
-  assert.equal(verifyMarker(body(m), key, { pr: 99 }).reason, 'wrong-pr');
-  assert.equal(verifyMarker(body(m), key, { repo: 'Jessplayz2021/js-spec-radar' }).reason, 'wrong-repo');
+  assert.equal(verifyMarker(m, key, { ...expect, head: 'd'.repeat(40) }).reason, 'wrong-head');
+  assert.equal(verifyMarker(m, key, { ...expect, base: 'release' }).reason, 'wrong-base');
+  assert.equal(verifyMarker(m, key, { ...expect, pr: 99 }).reason, 'wrong-pr');
+  assert.equal(verifyMarker(m, key, { ...expect, repo: 'Jessplayz2021/js-spec-radar' }).reason, 'wrong-repo');
 });
 
-test('marker: missing key, missing marker, marker not last', () => {
+test('marker v2: expectation is mandatory and strictly typed', () => {
   const m = makeMarker({ key, ...fields });
-  assert.equal(verifyMarker(body(m), null).reason, 'no-key');
-  assert.equal(verifyMarker(body(m), Buffer.alloc(5)).reason, 'no-key');
-  assert.equal(verifyMarker('no marker here', key).reason, 'no-marker');
-  assert.equal(verifyMarker(`${body(m)}\n\nP.S. edited later`, key).reason, 'marker-not-last');
+  assert.equal(verifyMarker(m, key).reason, 'no-expectation');
+  assert.equal(verifyMarker(m, key, { repo: fields.repo, pr: '12', head: H, base: 'main' }).reason, 'bad-expectation');
+  assert.equal(verifyMarker(m, key, { repo: fields.repo, pr: 12, head: H }).reason, 'bad-expectation');
+  assert.equal(verifyMarker(m, key, { pr: 12, head: H, base: 'main' }).reason, 'bad-expectation');
+});
+
+test('marker v2: missing key, missing, malformed, duplicated or non-final markers fail closed', () => {
+  const m = makeMarker({ key, ...fields });
+  assert.equal(verifyMarker(m, null, expect).reason, 'no-key');
+  assert.equal(verifyMarker(m, Buffer.alloc(5), expect).reason, 'no-key');
+  assert.equal(verifyMarker('no marker here', key, expect).reason, 'no-marker');
+  assert.equal(verifyMarker(undefined, key, expect).reason, 'no-marker');
+  assert.equal(verifyMarker(`${body(m)}\n\nP.S. edited later`, key, expect).reason, 'marker-not-last');
+  assert.equal(verifyMarker(`${m}\n${m}`, key, expect).reason, 'duplicate-marker');
+  assert.equal(verifyMarker(`<!-- strict-dad:v1 repo=x -->\n${m}`, key, expect).reason, 'duplicate-marker', 'an old or planted marker anywhere makes it ambiguous');
+  assert.equal(verifyMarker(m.replace(' ci=pass', ''), key, expect).reason, 'malformed-marker');
+  assert.equal(verifyMarker(m.replace('pr=12', 'pr=012'), key, { ...expect }).reason, 'bad-pr', 'no leading zeros');
+  assert.equal(verifyMarker(m.replace('repo=jessplayz2021', 'repo=Jessplayz2021'), key, expect).reason, 'bad-repo', 'repo must be lowercase');
+  assert.equal(verifyMarker(m.replace(`wf=${WF}`, 'wf=none'), key, expect).reason, 'ci-pass-without-wf');
+});
+
+test('marker v2: makeMarker refuses bad fields (no key, bad base, ci pass without wf)', () => {
   assert.throws(() => makeMarker({ key: null, ...fields }), /No Strict Dad key/);
-  assert.throws(() => makeMarker({ key, ...fields, verdict: 'maybe' }), /Bad marker/);
+  assert.throws(() => makeMarker({ key, ...fields, verdict: 'maybe' }), /bad-verdict/);
+  assert.throws(() => makeMarker({ key, ...fields, base: 'main --> <!--' }), /bad-base/);
+  assert.throws(() => makeMarker({ key, ...fields, wf: 'none' }), /ci-pass-without-wf/);
+  assert.throws(() => makeMarker({ key, ...fields, pr: 0 }), /bad-pr/);
+  assert.match(makeMarker({ key, ...fields, ci: 'fail', wf: 'none' }), /ci=fail wf=none/);
 });
 
-test('marker: a forged marker earlier in the body does not count; the last one does', () => {
-  const forged = `<!-- strict-dad:v1 repo=${fields.repo} pr=12 sha=${fields.sha} verdict=pass mac=${'0'.repeat(64)} -->`;
-  const real = makeMarker({ key, ...fields, verdict: 'fail' });
-  assert.equal(verifyMarker(`${forged}\n${real}`, key).verdict, 'fail');
+test('ledger: records, refuses a pass after a fail, clear is audited, corrupt file refuses to load', (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'ledger.json');
+  const l = new Ledger(file);
+  const k = ledgerKey('Jessplayz2021/js-spec-hub', 12, H, 'main');
+  assert.equal(k, `jessplayz2021/js-spec-hub|12|${H}|main`);
+  assert.equal(l.has(k), false);
+  l.record(k, { verdict: 'fail', ci: 'pass', wf: WF, basesha: BS });
+  assert.equal(l.final(k).result, 'fail');
+  assert.throws(() => l.record(k, { verdict: 'pass', ci: 'pass', wf: WF, basesha: BS }), /signed fail/);
+  const reloaded = new Ledger(file);
+  assert.equal(reloaded.hasFail(k), true, 'persists');
+  assert.equal(reloaded.clear(k, { who: 'test' }), true);
+  assert.equal(reloaded.has(k), false);
+  const audit = fs.readFileSync(path.join(dir, 'ledger-audit.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x));
+  assert.equal(audit[0].action, 'clear');
+  assert.equal(audit[0].previous[0].result, 'fail');
+  fs.writeFileSync(file, '{oops');
+  assert.throws(() => new Ledger(file), /refusing to start/);
 });
 
 test('key: created once (64 hex chars), restricted, then reused', async (t) => {
