@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath } from '../lib/marker.mjs';
-import { Ledger, ledgerKey } from '../lib/ledger.mjs';
+import { Ledger, ledgerKey, contentKey } from '../lib/ledger.mjs';
 import { readTrustedShas, trustedPipelinePath } from '../lib/trust.mjs';
 import { tmpDir } from './helpers.mjs';
 
@@ -147,6 +147,39 @@ test('ledger: a damaged shape refuses to load (no silently forgotten results)', 
   assert.throws(() => new Ledger(file), /refusing to start/);
   fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { [k]: [good] } }));
   assert.equal(new Ledger(file).final(k).cireason, 'self-change');
+});
+
+test('V4-4 ledger: a failing verdict marks the content (repo|tree|base); it persists, blocks a pass under any key, and clears audited', (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'ledger.json');
+  const l = new Ledger(file);
+  const ck = contentKey('Jessplayz2021/js-spec-hub', 'c'.repeat(40), 'main');
+  assert.equal(ck, `jessplayz2021/js-spec-hub|${'c'.repeat(40)}|main`);
+  const k1 = ledgerKey('Jessplayz2021/js-spec-hub', 12, H, 'main');
+  const k2 = ledgerKey('Jessplayz2021/js-spec-hub', 13, 'd'.repeat(40), 'main');
+  l.record(k1, T({ verdict: 'fail', content: ck }));
+  assert.equal(l.hasContentFail(ck), true);
+  const reloaded = new Ledger(file);
+  assert.equal(reloaded.hasContentFail(ck), true, 'persists');
+  assert.throws(() => reloaded.record(k2, T({ verdict: 'pass', content: ck })), /exact content already has a signed fail/);
+  assert.equal(reloaded.has(k2), false);
+  reloaded.record(k2, T({ verdict: 'fail', content: ck }));
+  assert.equal(reloaded.clearContent(ck, { who: 'test' }), true);
+  assert.equal(reloaded.hasContentFail(ck), false);
+  assert.equal(reloaded.clearContent(ck), false);
+  const audit = fs.readFileSync(path.join(dir, 'ledger-audit.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x));
+  assert.equal(audit.at(-1).action, 'clear-content');
+  assert.equal(audit.at(-1).previous.length, 2);
+  // A ci-only failure (self-change with a passing verdict) is not a content fail.
+  const k3 = ledgerKey('Jessplayz2021/js-spec-hub', 14, 'e'.repeat(40), 'main');
+  const ck3 = contentKey('Jessplayz2021/js-spec-hub', 'e'.repeat(40), 'main');
+  reloaded.record(k3, T({ content: ck3 }));
+  assert.equal(reloaded.hasContentFail(ck3), false);
+  // Bad shapes refuse to load.
+  for (const contentFails of [[], { 'a|b': [{ pair: 'x' }] }, { [ck]: [] }, { [ck]: [{ nope: 1 }] }]) {
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries: {}, contentFails }));
+    assert.throws(() => new Ledger(file), /refusing to start/, JSON.stringify(contentFails));
+  }
 });
 
 test('ledger: Windows file locks are retried; a ledger that can\'t be saved is broken and the record is undone', () => {

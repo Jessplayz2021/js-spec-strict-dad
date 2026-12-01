@@ -158,6 +158,20 @@ test('actions are refused over the tailnet (remote), even with the header', asyn
   assert.equal(r.status, 403);
 });
 
+test('round 4: every request from a socket that isn\'t this PC is refused, whatever its Host header says', async (t) => {
+  const server = createServer({ auth: { status: () => ({ state: 'ok' }) }, reviewer: { counts: () => ({}) }, config: normalizeConfig({}), log: silentLog });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const port = server.address().port;
+  const ask = (remoteAddress) => new Promise((resolve) => {
+    const req = Object.assign(new (class extends EventTarget {})(), { url: '/health', method: 'GET', headers: { host: `127.0.0.1:${port}` }, socket: { remoteAddress }, on() { return this; } });
+    const res = { status: 0, writeHead(s) { this.status = s; return this; }, setHeader() {}, end() { resolve(this.status); } };
+    server.emit('request', req, res);
+  });
+  for (const peer of ['192.168.1.20', '100.64.0.7', '::ffff:10.0.0.1', undefined]) assert.equal(await ask(peer), 403, String(peer));
+  for (const peer of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) assert.equal(await ask(peer), 200, peer);
+});
+
 test('demo mode starts on its own port, reviews made-up PRs and sends nothing anywhere', async () => {
   const s = await start({ demo: true, port: 0, log: silentLog });
   try {

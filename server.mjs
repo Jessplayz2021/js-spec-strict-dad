@@ -20,7 +20,8 @@ import { createReviewer, defaultFileExists } from './lib/reviewer.mjs';
 import { findClaude, runClaude } from './lib/claude.mjs';
 import { checkoutCommit, basicHeader } from './lib/checkout.mjs';
 import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } from './lib/remote.mjs';
-import { demoGitHub, demoRunClaude, demoCheckout, DEMO_WORKFLOW_SHA } from './lib/demo.mjs';
+import { demoGitHub, demoRunClaude, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
+import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
 import { Ledger, ledgerKey, sameTuple } from './lib/ledger.mjs';
@@ -48,6 +49,7 @@ const SECURITY_HEADERS = {
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOOPBACK_PEERS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
   const payload = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
@@ -149,6 +151,9 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const url = new URL(req.url, 'http://local');
       const port = server.address()?.port;
       let gate = { ok: true, remote: false };
+      // The socket itself must be this PC (Tailscale Serve also connects from loopback): a Host
+      // header can be anything, the peer address can't.
+      if (!LOOPBACK_PEERS.has(req.socket?.remoteAddress)) return send(res, 403, { error: 'This app only answers this PC.' });
       if (guardHost) {
         const host = String(req.headers.host ?? '');
         const name = host.replace(/:\d+$/, '');
@@ -235,7 +240,10 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const t = typeof b.token === 'string' ? clearTokens.get(b.token) : null;
       if (t) clearTokens.delete(b.token);
       if (!t || t.key !== lk || t.exp < Date.now()) return send(res, 403, { error: 'Missing, used, expired or mismatched confirmation token. Use the Clear button on the Strict Dad page.' });
+      const content = ledger.final(lk)?.content;
       const ok = ledger.clear(lk, { who: 'local page' });
+      // The content-keyed fail of that review goes too, or the same files could never pass again.
+      if (ok && content) ledger.clearContent(content, { who: 'local page' });
       return send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Nothing in the ledger for that.' });
     }
     return send(res, 404, { error: 'Not found.' });
@@ -267,7 +275,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     await auth.connect();
     reviewer = createReviewer({
       config, state: new StateStore(null), ledger, log,
-      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, trustedShas: () => new Set([DEMO_WORKFLOW_SHA]), findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
+      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, trustedShas: () => new Set([DEMO_WORKFLOW_SHA]), jwks: () => demoJwks, findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
     });
   } else {
     const loaded = loadConfig(path.join(ROOT, 'config.json'));
@@ -280,6 +288,8 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     if (k.warning) log.warn(`  ${k.warning}`);
     // A ledger that can't be read stops start-up: forgetting a signed fail would be failing open.
     ledger = new Ledger(path.join(ROOT, 'data', 'ledger.json'));
+    // GitHub's OIDC signing keys, for the pipeline attestations (fetched on first use, cached by kid).
+    const jwks = createJwksCache();
     auth = createAuth();
     await auth.connect();
     reviewer = createReviewer({
@@ -287,6 +297,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
       deps: {
         gh: auth.gh, login: auth.login, token: auth.token, key: () => key,
         trustedShas: () => readTrustedShas(config.trustedPipelineFile || trustedPipelinePath()),
+        jwks: () => jwks,
         findClaude: () => findClaude({ override: config.claudePath }),
         runClaude: (opts) => runClaude(opts),
         checkout: (opts) => checkoutCommit(opts),

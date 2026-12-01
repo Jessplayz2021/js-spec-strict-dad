@@ -22,6 +22,7 @@ Plain Node, zero dependencies, ES modules, `node:test`. Part of **JS Spec**, the
 templates/caller.yml               the tiny workflow every other repo gets
 checks/security.mjs                the security checker and the shared self-change rules (embedded into the workflow)
 checks/tests.mjs                   test-job helper: pick the Node version, node --check
+checks/attest.mjs                  verifies the pipeline's GitHub-signed attestation (shared with IDM)
 server.mjs, lib/, public/          the local reviewer and its status page (port 4189, demo 4199)
 tools/enable-access.mjs            lets your other private repos call this workflow
 tools/install-caller.mjs           writes the caller workflow into a local checkout
@@ -29,7 +30,7 @@ tools/embed.mjs                    copies checks/*.mjs into the workflow after y
 START-STRICT-DAD.bat               double-click to start the reviewer
 ```
 
-**For IDM:** the self-change rules (`selfChangeFindings`, `reachableScripts`, `scriptFiles`, `isTestPath`, `isTestRelated`, `isTestFileName`, `SELF_CHECK_MESSAGE`) live in `checks/security.mjs`. That file is canonical and self-contained: it imports only Node built-ins, never the rest of Strict Dad. It has to stay a single file because it is embedded into the workflow. Vendor it from a tagged commit.
+**For IDM:** the self-change rules (`selfChangeFindings`, `reachableScripts`, `scriptFiles`, `isTestPath`, `isTestRelated`, `isTestFileName`, `SELF_CHECK_MESSAGE`) live in `checks/security.mjs`. That file is canonical and self-contained: it imports only Node built-ins, never the rest of Strict Dad. It has to stay a single file because it is embedded into the workflow. Vendor it from a tagged commit. The same goes for **`checks/attest.mjs`** (`verifyAttestation`, `bindMergeCommit`, `createJwksCache`, `readZipEntry`): one file, Node built-ins only, so IDM checks the attestation exactly the way the reviewer does.
 
 ## The checks
 
@@ -38,10 +39,15 @@ START-STRICT-DAD.bat               double-click to start the reviewer
 1. Checks out the PR head (token not kept on disk).
 2. Picks Node: the repo's `package.json` `engines.node` (e.g. `>=22.0.0`), else **26**.
 3. `node --check` on every tracked `.js/.mjs/.cjs` (parses, never runs).
-4. `npm ci` **only** if `package-lock.json` pins at least one package (the family has none).
-5. `npm test`, if there's a real test script.
+4. `npm ci` **only** if `package-lock.json` pins at least one package (the family has none). Otherwise every committed `node_modules/` folder is deleted first, so a PR can't ship its own `node_modules/.bin/node` and swap the Node that runs the tests.
+5. Refuses to run if any `node_modules/.bin/node*` exists (a package's bin named `node`).
+6. `npm test`, if there's a real test script.
 
-It runs on `ubuntu-latest`. A caller can ask for `windows-latest` or `ubuntu-24.04` (`node tools/install-caller.mjs <repo> --windows`); anything else, such as a self-hosted runner, falls back to `ubuntu-latest`.
+It always runs on `ubuntu-latest`. The caller passes no inputs at all (no runner choice, no Node override): everything the pipeline does is decided inside `js-spec-strict-dad`.
+
+### strict-dad/attest
+
+The last job, `Attest`, runs only when Tests and Security succeeded. It asks GitHub for an OIDC token with the audience `strict-dad-attest` and uploads it as the artifact `strict-dad-attestation` (one file, `attestation.jwt`, kept 90 days). It never checks out or runs PR code, and it is the only job with `id-token: write`. See "The attestation" below.
 
 ### strict-dad/security
 
@@ -57,8 +63,11 @@ It judges only **lines the PR adds or changes** (against the merge base, always 
 | No shell options, child_process or exec() | any `shell:` that isn't `false`, `.shell =`, `['shell'] =`; **any** `child_process` mention; `createRequire`; `process.getBuiltinModule`; a bare `exec(`. Starting `cmd`/`powershell`/`bash` as a program warns. |
 | No new npm dependencies | any new dependency name (if it's really wanted, Jess overrides it in IDM; a PR-description line isn't enough, since anyone writing the PR could add one); git/URL/file/`user/repo`/`npm:` specs; `overrides`, `resolutions`, `bundle(d)Dependencies`. |
 | Lockfile sanity | dependencies without `package-lock.json`; other lockfiles; a malformed lockfile; **any** pinned package when `package.json` declares none; entries without `resolved`, `link` entries, foreign registries, missing `sha512` integrity. |
+| More speed bumps (round 4) | `Reflect.get`/`Reflect.apply`; the global object by a computed name (`globalThis[x]`); a name decoded with `[atob(`; `getPrototypeOf(...).constructor` (AsyncFunction); `URL('data:'/'blob:')` and such Workers; `module.register`; `.git/hooks`; `process.binding`/`_linkedBinding`/`execve`/`dlopen` and `process[...]`; `node:inspector`, `node:wasi`, `node:module`. Not caught (known): `new Worker(file)` and network calls in app code. |
+| Tests stay local | in `tests/` files (otherwise exempt from the code rules): `fetch`, `http(s).request/get` to anything but a literal `127.0.0.1`/`localhost` URL, and `net`/`tls`/`dgram` connections. |
+| No committed node_modules, .bin/ or executables | a `node_modules/` folder anywhere, any `.bin/` folder, or a file with mode `100755`. |
 | Shell scripts | `bash -n` (no bash at all is a failure), then `shellcheck --severity=warning`. |
-| Changes to its own checks | **a warning, never a failure.** It's decided from the compare file list by the reviewer and by IDM, never from this job's status. The status says "Passed; changes its own checks (Jess decides in IDM)". It covers `.github/`, any `.npmrc` or `.gitattributes`, deleted or renamed-away tests (`test/`, `tests/`, `Tests/`, `*.test.*`), and a changed `test`/`pretest`/`posttest` script or any script those reach: `npm run [-s\|--silent] x`, `npm test`, `yarn x`, `node --run x`, `npm-run-all`/`run-s`/`run-p` (with globs), and env/`cross-env`/`npx` prefixes. It also covers files those scripts run directly, and `--prefix dir` packages (`dir/package.json`). |
+| Changes to its own checks | **a warning, never a failure.** It's decided from the compare file list by the reviewer and by IDM, never from this job's status. The status says "Passed; changes its own checks (Jess decides in IDM)". It covers `.github/`, any `.npmrc` or `.gitattributes`, committed `node_modules/`, `.bin/` or executable files, a changed `engines` field, deleted or renamed-away tests (`test/`, `tests/`, `Tests/` (leaving them always counts), and files named like tests anywhere: `*test*.js/mjs/cjs/ts`, `*_test.*`, `*.spec.*`, `*.test.*`, `test.*`), and a changed `test`/`pretest`/`posttest` or install (`preinstall`/`install`/`postinstall`/`prepare`) script or any script those reach: `npm run [-s\|--silent] x`, `npm test`, `yarn x`, `node --run x`, `npm-run-all`/`run-s`/`run-p` (with globs), and env/`cross-env`/`npx` prefixes. It also covers files those scripts run directly, and `--prefix dir` packages (`dir/package.json`). |
 
 Only the top-level `tests/` folder is exempt from the code-pattern rules; nothing under `public/` or `lib/` ever is.
 
@@ -69,15 +78,28 @@ The local reviewer posts **one** review comment per (head, base) pair, findings 
 ## How a pull request is kept from changing its own checks
 
 - **The checker isn't in the PR.** `tools/embed.mjs` copies `checks/security.mjs` and `checks/tests.mjs` **into** `strict-dad.yml`, which GitHub fetches from `js-spec-strict-dad` itself. A test fails if they drift.
-- **PR code never holds a token that can set a status.** Only `start` and `report` have `statuses: write`, and they never check out or run anything. The workflow default is `permissions: {}`.
+- **PR code never holds a token that can set a status or mint an attestation.** Only `start` and `report` have `statuses: write`, only `Attest` has `id-token: write`, and none of them check out or run anything. The workflow default is `permissions: {}`.
 - **PR text never reaches a script.** No `run:` block contains `${{ }}`; PR output runs behind `::stop-commands::`; no `pull_request_target`; actions pinned by SHA.
-- **The caller lives in the PR's branch, so the reviewer trusts runs, not statuses, and binds them to this PR and base (`lib/ci.mjs`):**
-  - **no other PR (any state) shares the head commit**: checked with `/commits/H/pulls` and an issue search. An incomplete search counts as "can't verify";
-  - **every** `pull_request` run for H on the caller path completed successfully, and came from the PR's own head repository;
-  - **at least one of them started after T**, the newest `base_ref_changed`/`reopened` event on the PR's complete timeline (or the PR's creation). A run against an older base doesn't count;
-  - in every run, **every** reference into `jessplayz2021/js-spec-strict-dad` is exactly `.github/workflows/strict-dad.yml` (compared case-insensitively, no `..`) at a SHA listed in **`trusted-pipeline.json`**. There is at least one, and all runs used the same SHA;
-  - in every run, the jobs named exactly `strict-dad / Tests` and `strict-dad / Security` succeeded.
-- Callers never cancel runs (no `concurrency`), because a cancelled run would block "every run must pass".
+- **The caller lives in the PR's branch, so job names, statuses and `referenced_workflows` prove nothing on their own.** A rigged caller can skip the real `uses:` job (`if: false`) and add plain jobs named `strict-dad / Tests`; GitHub still lists the skipped workflow in `referenced_workflows` (confirmed live). So the root of trust is the **attestation** below; the older checks stay as belts.
+- Callers never cancel runs (no `concurrency`), because a cancelled run newer than the attested one blocks a pass.
+
+### The attestation (the root of trust for CI)
+
+GitHub signs the `Attest` job's OIDC token, and the token's claims say **which workflow file the job ran in**, at which commit, for which PR, base and run. A plain job in a rigged caller can mint a token too, but GitHub then names the caller, not `js-spec-strict-dad/.github/workflows/strict-dad.yml`. `lib/ci.mjs` passes CI only when (`checks/attest.mjs` does the token part):
+
+1. **Signature:** header `alg` exactly `RS256` (`none`, HS256 and every other alg refused), a `kid`, no `crit`; the key comes from GitHub's JWKS (`https://token.actions.githubusercontent.com/.well-known/jwks`, cached, refetched once for an unknown kid at most once a minute), an RSA public key of 2048+ bits; verified with `node:crypto`.
+2. **Token:** `iss` = `https://token.actions.githubusercontent.com`, `aud` = `strict-dad-attest`; `iat` not in the future (60 s skew), not older than 30 days, and inside the run's lifetime; `nbf` respected. (`exp` is ignored on purpose: the token is a record, checked later.)
+3. **Pipeline:** `job_workflow_ref` = `Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@<ref>` exactly (case-insensitive owner/repo), `job_workflow_sha` 40 hex and in `trusted-pipeline.json` (otherwise: wait, nothing signed).
+4. **Binding:** `repository` = this repo, `event_name` = `pull_request`, `ref` = `refs/pull/<this PR>/merge`, `base_ref` and `head_ref` = the PR's, `run_id` = the run it was downloaded from, `runner_environment` = `github-hosted`.
+5. **Merge commit:** the claim `sha` is the merge commit GitHub tested. Its parents must be exactly `[an ancestor of (or equal to) the current base head, H]`.
+6. **Runs:** A = the newest run for H with a valid attestation. Every run for H newer than A must also be finished, green and validly attested; an older failing run is fine (a fix re-ran). Any run still going means wait. **Any run for H carrying GitHub's genuine attestation for another PR is a refusal** (this catches a PR whose branch was force-pushed away, which `/commits/H/pulls` and the search can't find any more).
+7. **Belts on A:** no other PR shares the head; A comes from the PR's head repository; A started at or after T, the newest `base_ref_changed`/`reopened`/`automatic_base_change_succeeded`/`automatic_base_change_failed` event (or the PR's creation); every reference into `js-spec-strict-dad` is exactly `strict-dad.yml` at the attested SHA; the jobs `strict-dad / Tests`, `strict-dad / Security` and `strict-dad / Attest` succeeded.
+
+The artifact is downloaded through the API's 302 to GitHub's blob storage (`*.blob.core.windows.net` or `*.actions.githubusercontent.com` only, without the token), capped at 1 MB, and must be a zip with exactly one entry, `attestation.jwt` (16 KB max, CRC checked).
+
+**What GitHub actually sends** (live, run 46717874522 on this repo's self-test PR #4): `iss`, `aud`, `sub` (`repo:<owner@id>/<repo@id>:pull_request`), `repository`, `repository_id`, `repository_owner(_id)`, `repository_visibility`, `event_name`, `ref` (`refs/pull/4/merge`), `ref_type`, `ref_protected`, `base_ref`, `head_ref`, `sha` (the merge commit), `workflow`, `workflow_ref`/`workflow_sha` (the **caller**), `job_workflow_ref`/`job_workflow_sha` (the **reusable workflow** the job ran in), `run_id`, `run_number`, `run_attempt`, `runner_environment` (`github-hosted`), `actor(_id)`, `check_run_id`, `jti`, `iat`/`nbf`/`exp`. Header: `alg` RS256, `kid`, `typ` JWT, `x5t`.
+
+**Limits.** It proves the trusted pipeline ran green on the merge of H into the base GitHub used. It doesn't prove the base hasn't moved since (the merge parent only has to be an ancestor of the current base head); IDM re-checks at merge time. Retargets are tracked by T and `base_ref`. GitHub's automatic retarget (when a stacked PR's base branch is deleted) only happens with the repo's "automatically delete head branches" setting; without it the PR is closed (`base_ref_deleted`), seen live.
 
 ### The trust anchor: trusted-pipeline.json
 
@@ -116,6 +138,7 @@ The key is 32 random bytes in `%USERPROFILE%\.jsspec\strict-dad.key`, locked wit
 - **A signed tuple is final.** A different tuple for the same key is refused until Jess clears the entry on the PC. Clearing is audited in `data/ledger-audit.log`. It needs a one-time, 2-minute token that the server gives only to a same-origin request from its own status page (the **Clear** button), plus the app header. Any program on this PC as the same user could still imitate that request; this guard only stops one-shot scripts.
 - **Damaged or unsaveable ledger.** A ledger file with the wrong shape stops the reviewer from starting. Saves retry Windows file locks with back-off, and a ledger that still can't be saved stops all reviews until restart.
 - **"Already reviewed"** comes from the ledger only, never from a status.
+- **Content, not just heads (round 4).** A failing verdict also marks the content: `repo|tree of H|base` in `contentFails`. A new commit or PR with the identical tree against the same base gets a signed fail without an AI run, and the ledger refuses to record a pass for that content. This stops "push the same thing again until the AI says PASS". Clear on the status page clears both the entry and its content mark (audited as `clear` and `clear-content`).
 
 ### /api/verify (for IDM)
 
@@ -141,14 +164,15 @@ Anything uncertain means **no**. Each case has its own test.
 
 **Never signed: the reviewer waits and retries.** It sets a `pending` status with the reason, records nothing in the ledger, and looks again in 5 minutes. This happens when:
 - a Strict Dad run for the commit is still going, or was cancelled;
-- any GitHub API call fails or is rate-limited, or a list comes back partial or paginated-but-incomplete: workflow runs, jobs, the PR timeline, `/commits/H/pulls`, or the search (`incomplete_results`);
-- `trusted-pipeline.json` is missing or malformed, or a run used a pipeline SHA that isn't in it;
+- any GitHub API call fails or is rate-limited, or a list comes back partial or paginated-but-incomplete: workflow runs, jobs, artifacts, the artifact download, the merge commit, the PR timeline, `/commits/H/pulls`, or the search (`incomplete_results`);
+- GitHub's JWKS can't be fetched;
+- `trusted-pipeline.json` is missing or malformed, or the attested pipeline SHA isn't in it;
 - `package.json` can't be read;
 - no run has started since the base was last set, or no run exists at all, but only for the first `missingCiMinutes` (20).
 
 **Signed fail:**
-- **`cireason=failed`, CLI not run:** another PR shares the head; a run failed; a run came from another repository; a reference isn't exactly `strict-dad.yml`; the runs used different SHAs; a required job is missing, skipped or failed; no run against the current base after `missingCiMinutes`.
-- **`verdict=fail`:** something can't be inspected (the 300-file compare cap, a diff over `maxDiffKB` or one GitHub won't send, a text file without a readable patch); or the CLI errors, times out, or answers without exactly one well-formed verdict block with this run's nonce.
+- **`cireason=failed`, CLI not run:** another PR shares the head; a run for H carries an attestation for another PR; no run has a valid attestation (after `missingCiMinutes`) or a newer run has none; the merge commit isn't `[base ancestor, H]`; a run failed; the attested run came from another repository or before T; a reference isn't exactly `strict-dad.yml` at the attested SHA; a required job is missing, skipped or failed.
+- **`verdict=fail`:** something can't be inspected (the 300-file compare cap, a diff over `maxDiffKB` or one GitHub won't send, a changed text file without a patch that the diff doesn't mark as binary, a truncated file tree); the identical content already failed; more than 40 findings, or a critical/high one anywhere in the list (every finding is validated and counted before any are trimmed for display); or the CLI errors, times out, or answers without exactly one well-formed verdict block with this run's nonce.
 
 **Infrastructure failure isn't a verdict.** A reviewer crash (GitHub down mid-review, a write refused, the ledger unsaveable) leaves an `error` status and nothing final in the ledger. A signed comment that didn't post is re-sent.
 
@@ -156,7 +180,9 @@ Anything uncertain means **no**. Each case has its own test.
 
 ## The local reviewer
 
-`START-STRICT-DAD.bat` (or `npm start`) opens **http://127.0.0.1:4189**: waiting, queued, running and recent results, with Pause, "Check GitHub now", Retry (errors only; the CI gate still applies) and Clear (signed results, confirmed and audited). `npm run demo` runs it on **4199** with made-up PRs and a made-up Claude.
+`START-STRICT-DAD.bat` (or `npm start`) opens **http://127.0.0.1:4189**: waiting, queued, running and recent results, with Pause, "Check GitHub now", Retry (errors only; the CI gate still applies) and Clear (signed results, confirmed and audited). `npm run demo` runs it on **4199** with made-up PRs, a made-up Claude and attestations signed by a throwaway demo key.
+
+- **This PC only:** every request whose socket isn't loopback (`127.0.0.1`, `::1`) is refused before anything else, whatever its `Host` header says.
 
 - **Caps:** at most `dailyCap` (20) and `perRepoDailyCap` (8) AI runs a day. Only reviews where the CLI actually ran count.
 - **The checkout:** `git init` + `git fetch --depth=1 origin <sha>`.
@@ -181,7 +207,7 @@ claude.exe -p --output-format json --input-format text
 
 - **The PR stays inside the fence.** Everything the PR controls (base branch name, title, author, description, removed agent-file paths, file list, diff) goes between two random fence lines. Outside the fence there are only values Strict Dad made or checked.
 - **The verdict block needs this run's nonce.** It must be the one and only block, at the end, carrying a random nonce that appears only outside the fence. Anything else fails.
-- **Strict Dad reads the findings, not the model's word.** A `PASS` with a critical or high finding fails. Citations are checked against the checkout. A PR that contains Strict Dad's verdict-marker words fails.
+- **Strict Dad reads the findings, not the model's word.** A `PASS` with a critical or high finding fails. Citations are checked against the checkout. A PR that contains Strict Dad's verdict-marker words fails, also when they're disguised (case, spaces, underscores, Unicode dashes, full-width letters, invisible characters; the text is NFKC-normalised first).
 - **One rule for every PR:** it must not weaken tests or checks.
 - **The comment is built from parsed JSON.** HTML, `@mentions`, `[` and `]`, bare links, headings and `---` rules are defused, and tokens are redacted.
 - **The service writes only two things,** both through `lib/writeguard.mjs`: the `strict-dad/ai-review` status and one `COMMENT` review.
@@ -192,7 +218,7 @@ claude.exe -p --output-format json --input-format text
 2. Merge this repo's `main`.
 3. Create `%USERPROFILE%\.jsspec\trusted-pipeline.json` with that merge commit, `{ "shas": ["<sha of main>"] }`. Later merges are appended by IDM.
 4. Switch `self-test.yml` to call `Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, since a PR's own copy is never trusted. Until then this repo's PRs can't get a CI pass from the reviewer. It uses the PR's own copy only so the pipeline could be tested before it existed on `main`.
-5. Add the caller to each repo with `node tools/install-caller.mjs <repo> --write <checkout>`, one PR each. Keep the job id `strict-dad`. Those PRs are `cireason=self-change` by design; Jess signs them off in IDM.
+5. Add the caller to each repo with `node tools/install-caller.mjs <repo> --write <checkout>`, one PR each. Keep the job id `strict-dad`. The caller grants `contents: read`, `statuses: write` and `id-token: write` (the last one only reaches the `Attest` job) and passes no inputs. Those PRs are `cireason=self-change` by design; Jess signs them off in IDM.
 6. Start `START-STRICT-DAD.bat`. Needs Node 22+, `gh auth login`, and the Claude Code extension signed in.
 
 | Setting | Default | |

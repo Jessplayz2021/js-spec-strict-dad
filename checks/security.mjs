@@ -29,6 +29,7 @@ import { pathToFileURL } from 'node:url';
 // A PR that changes what judges it can't pass on its own: only Jess can wave it through, in IDM.
 export const SELF_CHECK_MESSAGE = "changes its own checks - needs Jess's explicit override in IDM";
 export const TEST_SCRIPTS = Object.freeze(['test', 'pretest', 'posttest']);
+export const INSTALL_SCRIPTS = Object.freeze(['preinstall', 'install', 'postinstall', 'prepare']);
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_FILES = 3000;
 const MAX_FINDINGS_PER_CHECK = 200;
@@ -214,6 +215,22 @@ const CODE_RULES = [
   { id: 'inner-html', on: 'strings', re: /\[\s*(["'`])srcdoc\1\s*\]\s*=(?!=)|\bsetAttribute\s*\(\s*(["'`])(?:srcdoc|on(?:click|dblclick|load|error|input|change|submit|focus|blur|key\w*|mouse\w*|pointer\w*|message))\2/gi, msg: 'sets srcdoc or an on* handler attribute.' },
   { id: 'vm-run', re: /\bvm\s*\.\s*(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\(|\bnew\s+vm\s*\.\s*Script\s*\(/g, msg: 'runs code through node:vm.' },
   { id: 'unicode-escape', re: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/g, msg: 'uses a \\u escape in code (outside a string): that only hides an identifier.' },
+  { id: 'eval', re: /\bReflect\s*\.\s*(?:get|apply)\s*\(/g, msg: 'reads or calls through Reflect.get/apply (a way to reach eval by a computed name).' },
+  { id: 'eval', re: /\b(?:globalThis|window|self|global)\s*\[/g, msg: 'reads the global object by a computed name.' },
+  { id: 'eval', re: /\[\s*atob\s*\(/g, msg: 'looks up a property by a name decoded with atob.' },
+  { id: 'new-function', re: /getPrototypeOf[^\n]*constructor/g, msg: 'reaches a function constructor (AsyncFunction/GeneratorFunction) through getPrototypeOf(...).constructor.' },
+  { id: 'dynamic-import', on: 'strings', re: /\bURL\s*\(\s*(["'`])(?:data|blob):/gi, msg: 'builds a data:/blob: URL (code hidden in a string).' },
+  { id: 'worker-eval', on: 'strings', re: /\bWorker\s*\(\s*(["'`])(?:data|blob):/gi, msg: 'starts a Worker from a data:/blob: URL.' },
+  { id: 'loader-hook', re: /\bmodule\s*\.\s*register\s*\(/g, msg: 'registers a module loader hook (module.register).' },
+  { id: 'git-hooks', on: 'strings', re: /\.git[\\/]+hooks/g, msg: 'touches .git/hooks.' },
+];
+// Test files skip the rules above (the hub's tests legitimately mention innerHTML and build a
+// Function from page code), but they must not talk to the network: only local servers.
+const LOCAL_URL = String.raw`(["'\x60])https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])[:/]`;
+const TEST_RULES = [
+  { id: 'test-network', on: 'strings', re: new RegExp(String.raw`\bfetch\s*\((?!\s*${LOCAL_URL})`, 'g'), msg: 'a test calls fetch() on something that isn\'t a plain 127.0.0.1/localhost URL.' },
+  { id: 'test-network', on: 'strings', re: new RegExp(String.raw`\bhttps?\s*\.\s*(?:request|get)\s*\((?!\s*${LOCAL_URL})(?![^)]*\bhost(?:name)?\s*:\s*(["'\x60])(?:127\.0\.0\.1|localhost)\2)`, 'g'), msg: 'a test makes an HTTP request that isn\'t clearly to 127.0.0.1/localhost.' },
+  { id: 'test-network', re: /\bnet\s*\.\s*(?:connect|createConnection)\s*\(|\b(?:tls|dgram)\s*\.\s*(?:connect|createSocket)\s*\(/g, msg: 'a test opens a raw network connection.' },
 ];
 const SHELL_RULES = [
   { id: 'shell-option', re: /\bshell\s*:(?!\s*false\b)/g, msg: 'sets a child-process shell option. Use execFile/spawn with an argument list and shell: false.' },
@@ -222,6 +239,8 @@ const SHELL_RULES = [
   { id: 'child-process', on: 'strings', re: /child_process/g, msg: 'uses child_process. Every command it runs needs a close look (execFile with an argument list, never a shell).' },
   { id: 'child-process', re: /\bcreateRequire\b/g, msg: 'uses createRequire (a way to load modules such as child_process without an import).' },
   { id: 'child-process', re: /\bgetBuiltinModule\s*\(/g, msg: 'uses process.getBuiltinModule (a way to load child_process or vm without an import).' },
+  { id: 'child-process', re: /\bprocess\s*(?:\.\s*(?:binding|_linkedBinding|execve|dlopen)\b|\[)/g, msg: 'uses process.binding/execve/dlopen or a computed process property.' },
+  { id: 'child-process', on: 'strings', re: /(["'`])(?:node:)?(?:inspector|inspector\/promises|wasi|module)\1/g, msg: 'loads node:inspector, node:wasi or node:module (ways to run code or hook the loader).' },
   { id: 'exec', re: /(?<![.\w$])(?:exec|execSync)\s*\(/g, msg: 'calls exec/execSync, which run a string through a shell.' },
   { id: 'shell-binary', on: 'strings', re: /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'`](?:cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|bash|sh)["'`]/gi, msg: 'starts a shell (cmd/powershell/bash) as a program. Make sure no untrusted text reaches its arguments.', severity: 'warn' },
 ];
@@ -246,7 +265,6 @@ const lineAt = (starts, index) => {
 
 /** Pattern findings for one JS file: [{ line, rule, message, severity }], one per rule per line. */
 export function scanJs(orig, { test = false } = {}) {
-  if (test) return [];
   const code = lexJs(orig);
   // Each rule runs on two views: regex bodies blanked, and regex bodies kept (in case the lexer
   // took a division for a regex and blanked real code).
@@ -261,10 +279,10 @@ export function scanJs(orig, { test = false } = {}) {
     const k = `${line}:${rule}`;
     if (!found.has(k)) found.set(k, { line, rule, message, severity });
   };
-  for (const r of [...CODE_RULES, ...SHELL_RULES]) {
+  for (const r of test ? TEST_RULES : [...CODE_RULES, ...SHELL_RULES]) {
     for (const text of views[r.on === 'strings' ? 'strings' : 'code']) for (const m of text.matchAll(r.re)) push(m.index, r.id, r.msg, r.severity);
   }
-  for (const p of code.problems) push(p, 'lexer', 'has a / the checker reads as an unterminated regex literal. Rewrite the line so it parses plainly (code that confuses the checker is treated as hiding something).');
+  if (!test) for (const p of code.problems) push(p, 'lexer', 'has a / the checker reads as an unterminated regex literal. Rewrite the line so it parses plainly (code that confuses the checker is treated as hiding something).');
   return [...found.values()].sort((a, b) => a.line - b.line);
 }
 export const isShellRule = (id) => SHELL_IDS.has(id);
@@ -451,7 +469,8 @@ function scriptGraph(pkg) {
   const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
   const seen = new Set();
   const dirs = new Set();
-  const todo = [...TEST_SCRIPTS];
+  // Install-time scripts run code too (npm ci, npm install): they count like the test scripts.
+  const todo = [...TEST_SCRIPTS, ...INSTALL_SCRIPTS];
   while (todo.length) {
     const name = todo.pop();
     if (seen.has(name)) continue;
@@ -482,8 +501,22 @@ export function scriptFiles(pkg) {
   return out;
 }
 
-/** Test code as far as deletions and renames go: top-level test/, tests/ or Tests/, or any *.test.* file. */
-export const isTestRelated = (p) => /^(?:test|tests|Tests)\//.test(p) || /(?:^|\/)[^/]*\.test\.[^/]+$/.test(p);
+/**
+ * Test code as far as deletions and renames go: top-level test/, tests/ or Tests/, or a file named
+ * like a test anywhere (*test*.{js,mjs,cjs,ts}, *_test.*, *.spec.*, *.test.*, test.*).
+ */
+export const isTestRelated = (p) => /^(?:test|tests|Tests)\//.test(p)
+  || /(?:^|\/)[^/]*test[^/]*\.(?:[cm]?js|ts)$/i.test(p)
+  || /(?:^|\/)[^/]*(?:_test\.|\.spec\.|\.test\.)[^/]+$/i.test(p)
+  || /(?:^|\/)test\.[^/]+$/i.test(p);
+
+/** Committed dependencies or executables: node_modules/ anywhere, any .bin/ folder, or an executable file mode. */
+export function trackedBinaryReason(p, mode) {
+  if (/(?:^|\/)node_modules(?:\/|$)/.test(p)) return 'commits node_modules (it can replace node and every tool the tests run)';
+  if (/(?:^|\/)\.bin(?:\/|$)/.test(p)) return 'commits a .bin/ folder (programs that end up on PATH)';
+  if (mode === '100755') return 'commits an executable file';
+  return null;
+}
 
 /**
  * Everything a PR changes about its own checks. `changes` = [{ path, from?, deleted }].
@@ -501,13 +534,18 @@ export function selfChangeFindings({ changes, basePkg, headPkg }) {
       if (/(?:^|\/)\.npmrc$/.test(p)) { add(p, 'npmrc-change', 'changes .npmrc'); break; }
       if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
     }
+    if (!c.deleted) { const why = trackedBinaryReason(c.path, c.mode); if (why) add(c.path, 'tracked-binary', why); }
     if (c.deleted && isTestRelated(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
     // Moving a test out of the test folders, or renaming it so the test runner no longer picks it up, is a deletion too.
-    if (c.from && isTestRelated(c.from) && (!isTestRelated(c.path) || (isTestFileName(c.from) && !isTestFileName(c.path)))) add(c.from, 'test-deleted', `moves a test out of the test suite (to ${c.path})`);
+    // Leaving a top-level test folder always counts, whatever the new name looks like.
+    const inTestDir = (p) => /^(?:test|tests|Tests)\//.test(p);
+    if (c.from && isTestRelated(c.from) && (!isTestRelated(c.path) || (inTestDir(c.from) && !inTestDir(c.path)) || (isTestFileName(c.from) && !isTestFileName(c.path)))) add(c.from, 'test-deleted', `moves a test out of the test suite (to ${c.path})`);
   }
   const get = (pkg, k) => (pkg && pkg.scripts && typeof pkg.scripts[k] === 'string' ? pkg.scripts[k] : null);
   const names = new Set([...reachableScripts(basePkg), ...reachableScripts(headPkg)]);
   for (const k of names) if (get(basePkg, k) !== get(headPkg, k)) add('package.json', 'test-script-change', `changes the "${k}" npm script`);
+  const engines = (pkg) => JSON.stringify(pkg && pkg.engines !== undefined ? pkg.engines : null);
+  if (engines(basePkg) !== engines(headPkg)) add('package.json', 'engines-change', 'changes "engines" (it picks the Node version the tests run on)');
   for (const f of new Set([...scriptFiles(basePkg), ...scriptFiles(headPkg)])) if (touched(f)) add(f, 'test-runner-change', 'changes a file the npm test scripts run');
   return out;
 }
@@ -558,14 +596,19 @@ function readBlob(repo, ref, p) {
 /** What the PR changes: [{ path, from?, status, deleted, added: Set<line> | 'all' }] plus the head file list and a reader. */
 export function collectChanges({ repo, base, head, all = false }) {
   const headRef = all ? 'HEAD' : head;
-  const tracked = git(repo, ['ls-tree', '-r', '-z', '--name-only', headRef]).toString('utf8').split('\0').filter(Boolean);
+  const modes = new Map();
+  for (const rec of git(repo, ['ls-tree', '-r', '-z', headRef]).toString('utf8').split('\0')) {
+    const tab = rec.indexOf('\t');
+    if (tab > 0) modes.set(rec.slice(tab + 1), rec.slice(0, rec.indexOf(' ')));
+  }
+  const tracked = [...modes.keys()];
   const files = new Set(tracked);
   const blob = (p, ref = headRef) => readBlob(repo, ref, p);
   const read = (p, ref = headRef) => { const b = blob(p, ref); return b.problem ? null : b.text; };
   let changes;
   let mergeBase = null;
   if (all) {
-    changes = tracked.map((p) => ({ path: p, status: 'A', deleted: false, added: 'all' }));
+    changes = tracked.map((p) => ({ path: p, status: 'A', deleted: false, added: 'all', mode: modes.get(p) }));
   } else {
     if (!SHA.test(base) || !SHA.test(head)) throw new Error('--base and --head must be full commit SHAs.');
     mergeBase = git(repo, ['merge-base', base, head]).toString('utf8').trim();
@@ -575,6 +618,7 @@ export function collectChanges({ repo, base, head, all = false }) {
       const status = raw[k][0];
       if (status === 'R' || status === 'C') { changes.push({ path: raw[k + 2], from: raw[k + 1], status, deleted: false }); k += 3; } else { changes.push({ path: raw[k + 1], status, deleted: status === 'D' }); k += 2; }
     }
+    for (const c of changes) if (!c.deleted) c.mode = modes.get(c.path);
     for (const c of changes) {
       if (c.deleted) continue;
       if (c.status === 'A') { c.added = 'all'; continue; }
@@ -625,6 +669,7 @@ export const defaultShellTools = {
 
 const CHECKS = [
   ['readable', 'Every changed file could be checked'],
+  ['tracked', 'No committed node_modules, .bin/ or executable files'],
   ['secrets', 'No secrets'],
   ['code', 'No innerHTML / eval / new Function in app code'],
   ['shell', 'No shell options, child_process or exec()'],
@@ -660,6 +705,8 @@ export async function runChecks({ repo, base, head, all = false, shellTools = de
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-dad-sh-'));
   try {
     for (const c of live) {
+      const bin = trackedBinaryReason(c.path, c.mode);
+      if (bin) add('tracked', { file: c.path, line: 0, rule: 'tracked-binary', message: `${bin}. Remove it from git.`, severity: 'fail' });
       const why = sensitiveFileReason(c.path);
       if (why) add('secrets', { file: c.path, line: 0, rule: 'sensitive-file', message: `adds ${why}. Keep it out of git (add it to .gitignore).`, severity: 'fail' });
       const b = blob(c.path);

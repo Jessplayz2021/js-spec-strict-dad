@@ -11,12 +11,13 @@ import { createGitHub } from '../lib/github.mjs';
 import { createReviewer, isAgentPr, inspectionProblems, fitBody } from '../lib/reviewer.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
-import { Ledger, ledgerKey } from '../lib/ledger.mjs';
+import { Ledger, ledgerKey, contentKey } from '../lib/ledger.mjs';
 import { BEGIN, END } from '../lib/verdict.mjs';
 import { verifyMarker } from '../lib/marker.mjs';
 import { WRITE_PATHS } from '../lib/writeguard.mjs';
 import { makeLogger } from '../lib/token.mjs';
 import { fakeFetch, FAKE_TOKEN } from './helpers.mjs';
+import { demoJwks, signAttestation, zipOne, attestationClaims, mergeShaFor, treeShaFor } from '../lib/demo.mjs';
 
 const ME = 'Jessplayz2021';
 const SHA = (c) => c.repeat(40);
@@ -32,17 +33,25 @@ function pr({ repo = 'js-spec-hub', number = 5, sha = SHA('a'), base = 'main', b
     base: { ref: base, sha: baseSha, repo: { full_name: `${ME}/${repo}` } },
   };
 }
-const run = (head, over = {}) => ({ id: 77, head_sha: head, event: 'pull_request', path: '.github/workflows/strict-dad.yml', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', head_repository: { full_name: `${ME}/${over.repo ?? 'js-spec-hub'}` }, referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over });
-const JOBS = [{ name: 'strict-dad / Tests', status: 'completed', conclusion: 'success' }, { name: 'strict-dad / Security', status: 'completed', conclusion: 'success' }];
+const run = (head, over = {}) => ({ id: 1000 + (parseInt(head.slice(0, 4), 16) % 9000), head_sha: head, event: 'pull_request', path: '.github/workflows/strict-dad.yml', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', head_repository: { full_name: `${ME}/${over.repo ?? 'js-spec-hub'}` }, referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over });
+const JOBS = ['Tests', 'Security', 'Attest'].map((n) => ({ name: `strict-dad / ${n}`, status: 'completed', conclusion: 'success' }));
+/** The reviewer's clock in these tests (the fake runs and their attestations are from this morning). */
+const NOON = Date.parse('2026-12-01T12:00:00Z');
 const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '+export const a = 1;' };
 
 /**
  * A fake GitHub. `prs`: repo -> [pr]; `prView(repo, n, callNo)` can override GET /pulls/n;
  * `runs`: head -> [run] (default one good run); `files`, `diffs`: head -> value; `pkgs`: ref -> text|null.
  */
-function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null, timeline = [] } = {}) {
+function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null, timeline = [], attest = null, trees = {}, modes = {}, treeTruncated = false } = {}) {
   const written = { statuses: [], reviews: [] };
   const views = {};
+  // Attestations (V4-3): every listed run gets a genuine one, signed with the demo key, unless
+  // attest(run, claims, pr) says otherwise (return a JWT string, or null for no artifact).
+  const runsSeen = new Map(); // repo:id -> run
+  const artifacts = []; // index+1 = artifact id
+  const merges = new Map(); // merge sha -> [base sha, head]
+  const treeOf = (h) => trees[h] ?? treeShaFor(h);
   const find = (repo, n) => (repos[repo] ?? []).find((p) => p.number === n);
   // PRs whose head is H: the ones in `repos`, plus `sharers[H]` (other PR numbers, e.g. a closed rigged one).
   const withHead = (repo, h) => [...(repos[repo] ?? []).filter((p) => p.head.sha === h).map((p) => ({ number: p.number, head: { sha: h } })), ...(sharers[h] ?? []).map((n) => ({ number: n, head: { sha: h } }))];
@@ -68,11 +77,38 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
       return p ? { json: p } : { status: 404 };
     }],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})/, (c, m) => {
+      if (m[2] === m[3]) return { json: { status: 'identical', files: [] } }; // the merge commit's base vs the base head
       if (compareStatus !== 200) return { status: compareStatus };
       if (c.headers.Accept === 'application/vnd.github.diff') return { text: diffs[m[3]] ?? 'diff --git a/lib/a.mjs b/lib/a.mjs\n+export const a = 1;\n', headers: { 'content-type': 'text/plain' } };
       return { json: { files: files[m[3]] ?? [FILE] } };
     }],
-    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\?head_sha=([0-9a-f]{40})/, (c, m) => ({ json: { workflow_runs: runs[m[2]] ?? [run(m[2])] } })],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\?head_sha=([0-9a-f]{40})/, (c, m) => {
+      const list = runs[m[2]] ?? [run(m[2], { repo: m[1] })];
+      for (const r of list) runsSeen.set(`${m[1]}:${r.id}`, r);
+      return { json: { workflow_runs: list } };
+    }],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\/(\d+)\/artifacts/, (c, m) => {
+      const r = runsSeen.get(`${m[1]}:${m[2]}`);
+      const p = r && (repos[m[1]] ?? []).find((x) => x.head.sha === r.head_sha);
+      if (!r || !p) return { json: { total_count: 0, artifacts: [] } };
+      const mergeSha = mergeShaFor(`${r.head_sha}:${p.base.sha}`);
+      merges.set(mergeSha, [p.base.sha, r.head_sha]);
+      const claims = attestationClaims({ repo: `${ME}/${m[1]}`, pr: p.number, baseRef: p.base.ref, headRef: p.head.ref, runId: r.id, wf: r.referenced_workflows?.[0]?.sha ?? WF, mergeSha, iat: Date.parse(r.created_at) });
+      const jwt = attest ? attest(r, claims, p) : signAttestation(claims);
+      if (jwt === null) return { json: { total_count: 0, artifacts: [] } };
+      artifacts.push(jwt);
+      return { json: { total_count: 1, artifacts: [{ id: artifacts.length, name: 'strict-dad-attestation', expired: false }] } };
+    }],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/artifacts\/(\d+)\/zip$/, (c, m) => {
+      const jwt = artifacts[Number(m[2]) - 1];
+      return jwt === undefined ? { status: 404 } : { text: zipOne(jwt), headers: { 'content-type': 'application/zip' } };
+    }],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/git\/commits\/([0-9a-f]{40})$/, (c, m) => {
+      const parents = merges.get(m[2]);
+      if (parents) return { json: { sha: m[2], tree: { sha: SHA('7') }, parents: parents.map((sha) => ({ sha })) } };
+      return { json: { sha: m[2], tree: { sha: treeOf(m[2]) }, parents: [{ sha: BS }] } };
+    }],
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/git\/trees\/([0-9a-f]{40})\?recursive=1$/, (c, m) => ({ json: { sha: m[2], truncated: treeTruncated, tree: [{ path: 'package.json', mode: '100644', type: 'blob' }, { path: 'lib/a.mjs', mode: '100644', type: 'blob' }, ...Object.entries(modes).map(([path, mode]) => ({ path, mode, type: 'blob' }))] } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\/(\d+)\/jobs/, (c, m) => ({ json: { jobs: jobsBy[m[2]] ?? jobs } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/contents\/package\.json\?ref=([0-9a-f]{40})$/, (c, m) => {
       if (contentsStatus !== 200) return { status: contentsStatus };
@@ -98,7 +134,7 @@ const verdictRun = (verdict) => async ({ prompt }) => {
 };
 const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = Date.now, trustedShas = () => new Set([WF]) } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]) } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const checkouts = [];
@@ -107,7 +143,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas,
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks,
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       checkout: async (opts) => { checkouts.push(opts); return { dir: 'C:/tmp/co', removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
@@ -285,15 +321,22 @@ test('P1b: another PR shares the head (rigged base, newest fake-green run) -> si
   const legit = run(SHA('a'), { id: 1, conclusion: 'failure', created_at: '2026-12-01T10:00:00Z' });
   const evil = run(SHA('a'), { id: 2, created_at: '2026-12-01T10:05:00Z' });
   const jobsBy = { 1: [JOBS[0], { ...JOBS[1], conclusion: 'failure' }], 2: [{ name: 'strict-dad', status: 'completed', conclusion: 'skipped' }, ...JOBS] };
-  for (const sharers of [{ [SHA('a')]: [6] }, {}]) {
-    const ctx = setup(t, { w: world({ runs: { [SHA('a')]: [legit, evil] }, jobsBy, sharers }) });
+  // (1) #6 still findable; (2) #6 gone and the rigged run has no Strict Dad attestation (its uses:
+  // job was skipped); (3) #6 gone (force-pushed away) and the run carries GitHub's attestation for #6.
+  const variants = [
+    [{ [SHA('a')]: [6] }, null, /another PR shares this commit \(#6\)/],
+    [{}, (r, c) => (r.id === 2 ? null : signAttestation(c)), /concluded "failure"/],
+    [{}, (r, c) => signAttestation(r.id === 2 ? { ...c, ref: 'refs/pull/6/merge', base_ref: 'rigged', head_ref: 'x' } : c), /attestation for PR #6/],
+  ];
+  for (const [sharers, attest, re] of variants) {
+    const ctx = setup(t, { w: world({ runs: { [SHA('a')]: [legit, evil] }, jobsBy, sharers, attest }) });
     await once(ctx);
     const v = verifyMarker(lastReview(ctx.w), KEY, expectFor());
     assert.equal(v.ok, true);
     assert.equal(v.ci, 'fail');
     assert.equal(ctx.runs.length, 0, 'no AI run for a commit whose CI can\'t be trusted');
     assert.equal(ctx.ledger.final(K()).result, 'fail');
-    assert.match(lastReview(ctx.w), sharers[SHA('a')] ? /another PR shares this commit \(#6\)/ : /every run must pass/);
+    assert.match(lastReview(ctx.w), re);
   }
 });
 
@@ -506,7 +549,70 @@ test('a signed fail is final: no re-review, retry refused, until the ledger entr
   assert.throws(() => ctx.ledger.record(K(), { verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF, basesha: BS }), /different result is already signed/);
   ctx.ledger.clear(K());
   await once(ctx);
+  assert.equal(ctx.runs.length, 1, 'V4-4: the same content (tree + base) already failed: no AI run');
+  assert.match(lastReview(ctx.w), /this exact content already failed/);
+  assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).verdict, 'fail');
+  // The page's clear does both (server.mjs): forget the entry and its content fail.
+  ctx.ledger.clear(K());
+  assert.equal(ctx.ledger.clearContent(contentKey(`${ME}/js-spec-hub`, treeShaFor(SHA('a')), 'main')), true);
+  await once(ctx);
   assert.equal(ctx.runs.length, 2, 'cleared: reviewed again');
+});
+
+// ---------- V4-4: content, not head ----------
+
+test('V4-4: identical content under a new head or PR is not re-reviewed after a signed fail', async (t) => {
+  const FAIL = { verdict: 'FAIL', findings: [{ severity: 'high', file: 'lib/a.mjs', line: 1, title: 't' }] };
+  const ledger = new Ledger(null);
+  const tree = SHA('6');
+  const ctx = setup(t, { w: world({ trees: { [SHA('a')]: tree } }), run: verdictRun(FAIL), ledger });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  // Same tree, same base, new head (a rebased or amended commit) in a new PR: no AI, signed fail.
+  const w2 = world({ repos: { 'js-spec-hub': [pr({ number: 8, sha: SHA('c') })] }, trees: { [SHA('c')]: tree } });
+  const ctx2 = setup(t, { w: w2, ledger });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 0);
+  const m = verifyMarker(lastReview(w2), KEY, expectFor(SHA('c'), 'main', 8));
+  assert.equal(m.ok, true);
+  assert.equal(m.verdict, 'fail');
+  assert.match(lastReview(w2), /this exact content already failed/);
+  assert.throws(() => ledger.record(ledgerKey(`${ME}/js-spec-hub`, 9, SHA('d'), 'main'), { verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF, basesha: BS, content: contentKey(`${ME}/js-spec-hub`, tree, 'main') }), /exact content already has a signed fail/);
+  // Another base is other content.
+  const w3 = world({ repos: { 'js-spec-hub': [pr({ number: 9, sha: SHA('d'), base: 'release' })] }, trees: { [SHA('d')]: tree } });
+  const ctx3 = setup(t, { w: w3, ledger });
+  await once(ctx3);
+  assert.equal(ctx3.runs.length, 1);
+});
+
+test('V4-4: an executable file or committed node_modules is a self-change; a truncated tree fails inspection', async (t) => {
+  const files = { [SHA('a')]: [FILE, { ...FILE, filename: 'node_modules/.bin/node', patch: '+#!/bin/sh' }, { ...FILE, filename: 'scripts/run.sh', patch: '+echo' }] };
+  const ctx = setup(t, { w: world({ files, modes: { 'node_modules/.bin/node': '100755', 'scripts/run.sh': '100755' } }) });
+  await once(ctx);
+  const m = verifyMarker(lastReview(ctx.w), KEY, expectFor());
+  assert.equal(m.ci, 'fail');
+  assert.equal(m.cireason, 'self-change');
+  const body = lastReview(ctx.w);
+  assert.match(body, /commits node_modules/);
+  assert.match(body, /commits an executable file/);
+  const ctx2 = setup(t, { w: world({ treeTruncated: true }) });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 0);
+  assert.equal(verifyMarker(lastReview(ctx2.w), KEY, expectFor()).verdict, 'fail');
+  assert.match(lastReview(ctx2.w), /tree is too large/);
+});
+
+test('V4-4: a changed text file with no patch fails unless the diff marks it binary', async (t) => {
+  const noPatch = { filename: 'lib/b.mjs', status: 'modified', additions: 1, deletions: 0, changes: 1 };
+  const ctx = setup(t, { w: world({ files: { [SHA('a')]: [FILE, noPatch] } }) });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 0);
+  assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).verdict, 'fail');
+  const png = { filename: 'img/logo.png', status: 'added', additions: 0, deletions: 0, changes: 0 };
+  const diff = 'diff --git a/lib/a.mjs b/lib/a.mjs\n+export const a = 1;\ndiff --git a/img/logo.png b/img/logo.png\nnew file mode 100644\nBinary files /dev/null and b/img/logo.png differ\n';
+  const ctx2 = setup(t, { w: world({ files: { [SHA('a')]: [FILE, png] }, diffs: { [SHA('a')]: diff } }) });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 1, 'a real binary file is fine');
 });
 
 // ---------- caps ----------

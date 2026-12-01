@@ -191,12 +191,12 @@ test('self-change: .github/, .npmrc, .gitattributes, deleted tests, reachable sc
   assert.deepEqual(run([], pkg('x', { pretest: 'a' }), pkg('x', { pretest: 'b' })), ['test-script-change']);
   assert.deepEqual(run([], pkg('x', { start: 'a' }), pkg('x', { start: 'b' })), [], 'unrelated scripts are fine');
   assert.deepEqual(run([{ path: 'tools/run.mjs' }], pkg('node tools/run.mjs')), ['test-runner-change']);
-  assert.deepEqual([...reachableScripts(pkg('npm run a && node --run b', { a: 'npm test', b: 'x' }))].sort(), ['a', 'b', 'posttest', 'pretest', 'test']);
+  assert.deepEqual([...reachableScripts(pkg('npm run a && node --run b', { a: 'npm test', b: 'x' }))].sort(), ['a', 'b', 'install', 'postinstall', 'posttest', 'preinstall', 'prepare', 'pretest', 'test']);
 });
 
 test('V3-5: script reachability covers -s/--silent, npm-run-all/run-s/run-p (with globs), yarn, env prefixes and --prefix', () => {
   const pkg = (test, extra = {}) => ({ scripts: { test, ...extra } });
-  const names = (p) => [...reachableScripts(p)].filter((n) => !['pretest', 'posttest', 'test'].includes(n)).sort();
+  const names = (p) => [...reachableScripts(p)].filter((n) => !['pretest', 'posttest', 'test', 'preinstall', 'install', 'postinstall', 'prepare'].includes(n)).sort();
   assert.deepEqual(names(pkg('npm run -s unit && npm run --silent lint', { unit: 'x', lint: 'y' })), ['lint', 'unit']);
   assert.deepEqual(names(pkg('npm-run-all --parallel unit lint', { unit: 'x', lint: 'y' })), ['lint', 'unit']);
   assert.deepEqual(names(pkg('run-s test:*', { 'test:a': 'x', 'test:b': 'y', build: 'z' })), ['test:a', 'test:b']);
@@ -371,4 +371,69 @@ test('output: step outputs carry only fixed words and numbers; workflow commands
 test('safeText strips control characters, backticks and pipes; the summary calls it a speed bump', () => {
   assert.equal(safeText('a\nb`c|d<e>'), 'a?b?c?d?e?');
   assert.match(renderMarkdown({ ok: true, changedFiles: 0, checks: [] }), /speed bump, not a sandbox/);
+});
+
+// ---------- round 4 (V4-4) ----------
+
+test('V4-4: a committed node_modules/.bin/node shim fails "tracked" and is a self-change', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'node_modules/.bin/node': '#!/bin/sh\necho "# pass 1"\n', 'tools/.bin/x': 'y\n' });
+  const res = await run(r);
+  assert.equal(res.ok, false);
+  assert.deepEqual(check(res, 'tracked').findings.map((f) => f.file).sort(), ['node_modules/.bin/node', 'tools/.bin/x']);
+  assert.equal(check(res, 'tracked').status, 'fail');
+  assert.ok(check(res, 'self').findings.some((f) => f.rule === 'tracked-binary'));
+});
+
+test('V4-4: an executable file (mode 100755) fails "tracked"', async (t) => {
+  const r = makeRepo(t, { 'package.json': PKG }, { 'scripts/go.mjs': 'const a = 1;\n' });
+  const git = (args) => execFileSync('git', ['-C', r.dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', windowsHide: true }).trim();
+  git(['update-index', '--chmod=+x', 'scripts/go.mjs']);
+  git(['commit', '-q', '-m', 'exec']);
+  const head = git(['rev-parse', 'HEAD']);
+  const res = await runChecks({ repo: r.dir, base: r.base, head, shellTools: fakeShellTools() });
+  assert.deepEqual(check(res, 'tracked').findings.map((f) => `${f.file}:${f.rule}`), ['scripts/go.mjs:tracked-binary']);
+  assert.match(check(res, 'tracked').findings[0].message, /executable/);
+});
+
+test('V4-4: install scripts and "engines" are part of the checks', () => {
+  const p = (scripts, extra = {}) => ({ scripts: { test: 'node --test tests/', ...scripts }, ...extra });
+  const self = (b, h, changes = []) => selfChangeFindings({ changes, basePkg: b, headPkg: h }).map((f) => f.rule);
+  for (const k of ['preinstall', 'install', 'postinstall', 'prepare']) assert.deepEqual(self(p({}), p({ [k]: 'node evil.mjs' })), ['test-script-change'], k);
+  assert.deepEqual(self(p({ postinstall: 'node tools/setup.mjs' }), p({ postinstall: 'node tools/setup.mjs' }), [{ path: 'tools/setup.mjs' }]), ['test-runner-change'], 'the file an install script runs');
+  assert.deepEqual(self(p({}, { engines: { node: '>=22' } }), p({}, { engines: { node: '>=18' } })), ['engines-change']);
+  assert.deepEqual(self(p({}), p({})), []);
+});
+
+test('V4-4: test-named files anywhere count for deletes and renames; leaving tests/ always counts', () => {
+  const run2 = (changes) => selfChangeFindings({ changes, basePkg: null, headPkg: null }).map((f) => f.rule);
+  for (const p of ['lib/a_test.js', 'lib/a.spec.ts', 'lib/test.js', 'src/footest.mjs']) assert.deepEqual(run2([{ path: p, deleted: true }]), ['test-deleted'], p);
+  assert.deepEqual(run2([{ path: 'lib/old-test.mjs', from: 'tests/a.test.mjs' }]), ['test-deleted'], 'out of tests/, even with a test-like name');
+  assert.deepEqual(run2([{ path: 'tests/b.test.mjs', from: 'tests/a.test.mjs' }]), []);
+});
+
+test('V4-4: more speed bumps (Reflect, computed global/process access, atob names, AsyncFunction, data:/blob: URLs, loader hooks, .git/hooks, native bindings)', () => {
+  const cases = [
+    ["Reflect.get(globalThis, 'ev' + 'al')('1');", 'eval'],
+    ['Reflect.apply(fn, null, []);', 'eval'],
+    ['globalThis[name]("1");', 'eval'],
+    ["window[atob('ZXZhbA==')]('1');", 'eval'],
+    ['const AF = Object.getPrototypeOf(async function () {}).constructor;', 'new-function'],
+    ["const u = new URL('data:text/javascript,1');", 'dynamic-import'],
+    ["new Worker('blob:https://x/1');", 'worker-eval'],
+    ["module.register('./hook.mjs', import.meta.url);", 'loader-hook'],
+    ["fs.writeFileSync('.git/hooks/pre-commit', s);", 'git-hooks'],
+    ["process.binding('spawn_sync');", 'child-process'],
+    ["process['dlopen'](m, f);", 'child-process'],
+    ["import inspector from 'node:inspector';", 'child-process'],
+    ["import { WASI } from 'node:wasi';", 'child-process'],
+    ["import { register } from 'node:module';", 'child-process'],
+  ];
+  for (const [src, rule] of cases) assert.ok(scanJs(src).some((f) => f.rule === rule && f.severity === 'fail'), `${src} -> ${rule}`);
+});
+
+test('V4-4: test files may talk to 127.0.0.1/localhost only', () => {
+  const bad = ["await fetch('https://example.com/x');", 'await fetch(url);', "http.get('http://example.com');", "net.connect(80, 'example.com');", "dgram.createSocket('udp4');"];
+  for (const src of bad) assert.ok(scanJs(src, { test: true }).some((f) => f.rule === 'test-network'), src);
+  const ok = ["await fetch('http://127.0.0.1:4500/api');", "await fetch(`http://localhost:${port}/x`);", 'el.innerHTML = 1;', "new Function('return 1');"];
+  for (const src of ok) assert.deepEqual(scanJs(src, { test: true }).filter((f) => f.severity === 'fail').map((f) => f.rule), [], src);
 });
