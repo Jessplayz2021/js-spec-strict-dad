@@ -253,3 +253,5 @@ node tools/embed.mjs                          # after editing checks/*.mjs (a te
 npm run demo                                  # the reviewer with made-up data on 4199
 node checks/security.mjs --repo <dir> --all   # scan a whole repo
 ```
+
+Round 5 self-test (throwaway).
