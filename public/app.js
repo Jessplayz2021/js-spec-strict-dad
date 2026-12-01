@@ -1,0 +1,86 @@
+// JS SPEC // STRICT DAD - status page. No framework, no innerHTML: every bit of text from the
+// server goes in with textContent.
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, props = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else n.setAttribute(k, v);
+  }
+  for (const k of kids) n.append(k);
+  return n;
+};
+const ago = (t) => {
+  if (!t) return '-';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(t).toLocaleDateString();
+};
+const short = (sha) => String(sha ?? '').slice(0, 7);
+const prLink = (repo, number) => {
+  const a = el('a', { href: `https://github.com/Jessplayz2021/${encodeURIComponent(repo)}/pull/${Number(number)}`, target: '_blank', rel: 'noopener noreferrer', text: `${repo} #${number}` });
+  return a;
+};
+
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  return res.ok;
+}
+
+let paused = false;
+
+function render(s) {
+  paused = s.paused;
+  $('#sub').textContent = `${s.demo ? 'Demo mode: made-up PRs, nothing is sent to GitHub. ' : ''}Reviews every new PR commit in your js-spec-* repos with read-only Claude Code, one at a time.`;
+  $('#today').textContent = `${s.reviewsToday} / ${s.dailyCap}`;
+  $('#queued').textContent = String(s.queue.length + (s.running ? 1 : 0));
+  $('#github').textContent = s.auth.state === 'ok' ? `Signed in as ${s.auth.login}` : s.auth.message || s.auth.state;
+  $('#claude').textContent = `${s.claude?.error ? s.claude.error : `Version ${s.claude?.version ?? '?'}`}${s.claude?.signingKey === false ? ' - NO SIGNING KEY, reviews are paused (see the terminal)' : ''}`;
+  $('#pause').textContent = s.paused ? 'Resume' : 'Pause';
+
+  const run = $('#running');
+  run.replaceChildren();
+  if (s.running) run.append(prLink(s.running.repo, s.running.number), ` at ${short(s.running.sha)}: ${s.running.step} (started ${ago(s.running.startedAt)})${s.running.agent ? ' - agent PR' : ''}`);
+  else run.textContent = s.paused ? 'Paused.' : s.capped ? `Daily cap reached (${s.dailyCap}). The queue waits until tomorrow.` : 'Nothing.';
+
+  const q = $('#queue');
+  q.replaceChildren();
+  if (!s.queue.length) q.append(el('li', { class: 'muted', text: 'Empty.' }));
+  for (const j of s.queue) q.append(el('li', {}, prLink(j.repo, j.number), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''}`));
+
+  const body = $('#recent');
+  body.replaceChildren();
+  if (!s.recent.length) body.append(el('tr', {}, el('td', { colspan: '6', class: 'muted', text: 'No reviews yet.' })));
+  for (const r of s.recent) {
+    const counts = r.counts ? ['critical', 'high', 'medium', 'low'].filter((k) => r.counts[k]).map((k) => `${r.counts[k]} ${k}`).join(', ') || 'none' : r.reason ?? '';
+    const result = el('span', { class: `tag ${r.state}`, text: r.state });
+    const link = r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Review' }) : '';
+    const retry = el('button', { type: 'button', class: 'small-btn', text: 'Retry' });
+    retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, sha: r.sha }); refresh(); });
+    body.append(el('tr', {},
+      el('td', {}, prLink(r.repo, r.number)),
+      el('td', { class: 'mono', text: short(r.sha) }),
+      el('td', {}, result),
+      el('td', { text: counts }),
+      el('td', { text: ago(r.at) }),
+      el('td', {}, link, ' ', retry)));
+  }
+  const p = s.lastPoll;
+  $('#poll-line').textContent = p ? (p.error ? `Last check ${ago(p.at)}: ${p.error}` : `Last check ${ago(p.at)}: ${p.repos} repos, ${p.prs} open PRs. Checks every ${s.pollSeconds}s.`) : 'Not checked GitHub yet.';
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state');
+    if (res.ok) render(await res.json());
+  } catch { $('#sub').textContent = 'Strict Dad is not answering. Is the window still open?'; }
+}
+
+$('#poll').addEventListener('click', async () => { await post('/api/poll'); setTimeout(refresh, 800); });
+$('#pause').addEventListener('click', async () => { await post(paused ? '/api/resume' : '/api/pause'); refresh(); });
+refresh();
+setInterval(refresh, 3000);
