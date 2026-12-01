@@ -170,6 +170,17 @@ export function isPipelineRef(ref, pipelineRepo = PIPELINE_REPO) {
   return repo === pipelineRepo.toLowerCase() && rest === PIPELINE_PATH && after.length > 0;
 }
 
+/** The lowercase owner/repo of a job_workflow_ref that has exactly the pipeline path, else null. */
+export function pipelinePathRepo(ref) {
+  if (typeof ref !== 'string' || ref.length > 400 || /\s/.test(ref) || ref.includes('..')) return null;
+  const at = ref.indexOf('@');
+  if (at === -1 || ref.indexOf('@', at + 1) !== -1) return null;
+  const parts = ref.slice(0, at).split('/');
+  if (parts.length < 3 || parts.slice(2).join('/') !== PIPELINE_PATH) return null;
+  const repo = `${parts[0]}/${parts[1]}`;
+  return isRepoName(repo) ? repo.toLowerCase() : null;
+}
+
 /**
  * Verifies an attestation JWT. `expect` = { repo, pr, baseRef, headRef, runId, trusted: Set<sha>,
  * runCreatedAt?, runUpdatedAt? }. `pipelineRepo` = the repo whose strict-dad.yml must have made
@@ -207,7 +218,13 @@ export async function verifyAttestation(token, { jwks, now = Date.now(), expect,
     const updated = toMs(expect.runUpdatedAt);
     if (Number.isFinite(created) && iat < created - SKEW_MS) return fail('iat before the run started');
     if (Number.isFinite(updated) && iat > updated + 10 * 60_000) return fail('iat after the run ended');
-    if (!isPipelineRef(c.job_workflow_ref, pipelineRepo)) return fail('job_workflow_ref is not the Strict Dad pipeline');
+    if (!isPipelineRef(c.job_workflow_ref, pipelineRepo)) {
+      // The pipeline path in some OTHER repository than the caller's own: most likely the pipeline
+      // repo was renamed. Flagged so callers can wait instead of failing (renames aren't supported).
+      const other = pipelinePathRepo(c.job_workflow_ref);
+      const caller = typeof expect.repo === 'string' ? expect.repo.toLowerCase() : null;
+      return fail('job_workflow_ref is not the Strict Dad pipeline', other && other !== caller ? { otherPipelineRepo: other } : {});
+    }
     if (typeof c.job_workflow_sha !== 'string' || !SHA.test(c.job_workflow_sha)) return fail('no job_workflow_sha');
     const refAfter = c.job_workflow_ref.slice(c.job_workflow_ref.indexOf('@') + 1).toLowerCase();
     if (SHA.test(refAfter) && refAfter !== c.job_workflow_sha) return fail('job_workflow_ref and job_workflow_sha disagree');

@@ -99,13 +99,17 @@ The artifact is downloaded through the API's 302 to GitHub's blob storage (`*.bl
 
 **What GitHub actually sends** (live, run 46717874522 on this repo's self-test PR #4): `iss`, `aud`, `sub` (`repo:<owner@id>/<repo@id>:pull_request`), `repository`, `repository_id`, `repository_owner(_id)`, `repository_visibility`, `event_name`, `ref` (`refs/pull/4/merge`), `ref_type`, `ref_protected`, `base_ref`, `head_ref`, `sha` (the merge commit), `workflow`, `workflow_ref`/`workflow_sha` (the **caller**), `job_workflow_ref`/`job_workflow_sha` (the **reusable workflow** the job ran in), `run_id`, `run_number`, `run_attempt`, `runner_environment` (`github-hosted`), `actor(_id)`, `check_run_id`, `jti`, `iat`/`nbf`/`exp`. Header: `alg` RS256, `kid`, `typ` JWT, `x5t`.
 
-**Limits.** It proves the trusted pipeline ran green on the merge of H into the base GitHub used. It doesn't prove the base hasn't moved since: the merge parent only has to be an ancestor of `BS`, the base SHA frozen with the reviewed diff, not of the live branch. **IDM does the live check at merge time** (`GET /repos/{repo}/git/ref/heads/{base}` must still point at `BS`; if the base moved, IDM waits for a fresh run and review instead of merging). Retargets are tracked by T and `base_ref`. GitHub's automatic retarget (when a stacked PR's base branch is deleted) only happens with the repo's "automatically delete head branches" setting; without it the PR is closed (`base_ref_deleted`), seen live.
+**The base rule (agreed with IDM).** The attested merge commit's first parent must be **exactly** `BS`, the base SHA frozen with the reviewed diff; Strict Dad signs `basesha=BS`. If main moved after the run, Strict Dad waits (nothing signed, "close and reopen the PR, or push"), because GitHub re-runs reuse the old merge commit. When main moves after a signed review, Strict Dad sees the new base SHA and re-reviews the key: it waits for a run whose merge commit sits on the new base, then signs a new tuple with the new `basesha` (a new diff, so a new AI review). **IDM requires, at merge time, review `basesha` = the attested merge commit's `parents[0]` = the live base head** (`GET /repos/{repo}/git/ref/heads/{base}`); anything else waits for a fresh run and review.
+
+**Limits.** It proves the trusted pipeline ran green on the merge of H into exactly `BS`. Retargets are tracked by T and `base_ref`. Retargets are tracked by T and `base_ref`. GitHub's automatic retarget (when a stacked PR's base branch is deleted) only happens with the repo's "automatically delete head branches" setting; without it the PR is closed (`base_ref_deleted`), seen live.
 
 ### The trust anchor: trusted-pipeline.json
 
 The trusted pipeline versions come **only** from `%USERPROFILE%\.jsspec\trusted-pipeline.json` (or `trustedPipelineFile` in config), shaped `{ "shas": ["<40 hex>", ...], "revoked": ["<40 hex>", ...] }` (`revoked` is optional).
-- **Strict Dad only reads it.** IDM appends the merge commit after it merges a `js-spec-strict-dad` PR; Jess can add one on the PC.
+- **Strict Dad only reads it.** Trusting a pipeline SHA is a prompt in IDM: after a `js-spec-strict-dad` PR merges, IDM asks Jess to trust the merge commit ("Trust this commit…"), and only her answer adds it. Nothing adds a SHA automatically.
+- **Where it is.** `STRICT_DAD_TRUSTED_PIPELINE` or `JSSPEC_TRUSTED_PIPELINE` (IDM reads the same two), else `%USERPROFILE%\.jsspec\trusted-pipeline.json`. If both variables are set and name different files, nothing is trusted: the reviewer waits with a clear error until one is removed.
 - **Revoking.** The list only grows otherwise, so when a fix to Tests or Security lands, Jess moves the older SHAs to `revoked` (IDM mirrors the same rule). **Revoked always loses**, even if the SHA is still in `shas`. A PR whose only attested run used a revoked version waits for a re-run on a trusted one; nothing is signed meanwhile.
+- **Renaming `js-spec-strict-dad` isn't supported: rename it back.** The reviewer only accepts `Jessplayz2021/js-spec-strict-dad`. A run attested by the pipeline in any other repository waits (pending, nothing signed); it never becomes a signed CI fail.
 - **No SHA is ever trusted because a branch points at it.** The reviewer doesn't read `main` or any other ref by name.
 - **Missing, malformed, or a run on a version not in it:** nothing is signed. The review waits.
 - **Never put a PR's merge commit SHA in it.** That would trust the PR's own copy of the pipeline. Round 2's live test used a scratch `config.json` with one; no `config.json` is committed, since it's git-ignored.
@@ -134,9 +138,14 @@ The key is 32 random bytes in `%USERPROFILE%\.jsspec\strict-dad.key`, locked wit
 
 ### The ledger
 
-`data/ledger.json` holds one entry per `repo|pr|head|base`, and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`.
+`data/ledger.json` holds one history per `repo|pr|head|base` (`base` is the branch **name**, as IDM reads it; the base **SHA** is in the tuple), and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`.
+- **Re-reviews (final round).** A signed key is final only for its context. Strict Dad re-reviews it, appending a new final tuple, when:
+  - **the base SHA changed** (main moved): a full review, since the diff can differ;
+  - **the attested pipeline changed**: the newest successful run for the head used another trusted pipeline (M2 trusted), or the signed `wf` was retired (no longer trusted). The commit and base SHA are the same, so the AI verdict stands and **no AI run happens**: only the CI fields are re-signed. If the new pipeline isn't trusted yet, it waits. The ledger enforces this: with the same base SHA a new tuple may not change the verdict.
+  - A CI-failed entry (`wf=none`) stays final until the base SHA changes. The pipeline comparison runs at most every 10 minutes per signed key; the base SHA on every poll.
+  - The old marker then no longer equals the final tuple, so `/api/verify` says `ledger-mismatch` for it, and IDM sees the new signature.
 - **Recorded before posting.** The tuple is written together with the exact signed comment, **before** the comment is posted. If posting fails, the same signed comment is re-sent later; the commit is never reviewed twice. A review too long for GitHub is cut to fit, with the marker whole and last.
-- **A signed tuple is final.** A different tuple for the same key is refused until Jess clears the entry on the PC. Clearing is audited in `data/ledger-audit.log`. It needs a one-time, 2-minute token that the server gives only to a same-origin request from its own status page (the **Clear** button), plus the app header. Any program on this PC as the same user could still imitate that request; this guard only stops one-shot scripts.
+- **A signed tuple is final** for its context. A different tuple for the same key and the same base SHA and pipeline is refused until Jess clears the entry on the PC. Clearing is audited in `data/ledger-audit.log`. It needs a one-time, 2-minute token that the server gives only to a same-origin request from its own status page (the **Clear** button), plus the app header. Any program on this PC as the same user could still imitate that request; this guard only stops one-shot scripts.
 - **Damaged or unsaveable ledger.** A ledger file with the wrong shape stops the reviewer from starting. Saves retry Windows file locks with back-off, and a ledger that still can't be saved stops all reviews until restart.
 - **"Already reviewed"** comes from the ledger only, never from a status.
 - **Content, not just heads (rounds 4 and 5).** A failing verdict also marks the content, under two keys in `contentFails`: `repo|tree of H|base` and `repo|patch:<git patch-id --stable of the reviewed diff>|base`. The patch-id ignores whitespace and line numbers, so re-pushing the same change with other spacing, or rebased onto a no-op base commit, matches too. A new commit or PR matching either key against the same base gets a signed fail without an AI run, and the ledger refuses to record a pass for it. This stops "push the same thing again until the AI says PASS". The patch-id comes from `git patch-id --stable` on stdin (no repository, no shell, a 30 s timeout); if it can't be computed the review is an error and is retried, never skipped.
@@ -159,7 +168,12 @@ Content-Type: application/json
 - **What `valid` means.** `valid: true` means the marker is **authentic and current**: the MAC is good, every field matches the request, and the ledger's final tuple equals the marker's tuple exactly. Whether that tuple is mergeable is IDM's rule (`verdict=pass` and `cireason=none`, or `self-change` plus Jess's sign-off).
 - **Fallback.** If the reviewer is down, IDM reads the key and `data/ledger.json` read-only and applies `verifyMarker()` from `lib/marker.mjs` plus the same tuple rule.
 
-**What the key does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **any process running as the same Windows user can read the key**, including local AI agents. Stronger options for later: run the reviewer under a dedicated low-privilege Windows account, with IDM using only `/api/verify`, or on the JS Spec OS mini PC as a separate user.
+**What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what she can here**:
+- read the signing key;
+- drive every PC-only action (the status page's Clear, Retry and Pause, `/api/verify`, IDM's page) by sending the same requests the pages send;
+- edit the files under `%USERPROFILE%\.jsspec`, including `trusted-pipeline.json`.
+
+The one-time tokens and app headers only stop one-shot scripts and other websites, not a local program. Planned mitigations: PROD-01, or a separate Windows account for the reviewer and IDM (with IDM using only `/api/verify`), and Windows Hello for the actions that matter (D3). Until then, treat any local agent as able to act as Jess on this PC.
 
 ## Fail closed
 
@@ -169,6 +183,8 @@ Anything uncertain means **no**. Each case has its own test.
 - a Strict Dad run for the commit is still going, or was cancelled;
 - any GitHub API call fails or is rate-limited, or a list comes back partial or paginated-but-incomplete: workflow runs, jobs, artifacts, the artifact download, the merge commit, the PR timeline, `/commits/H/pulls`, or the search (`incomplete_results`);
 - GitHub's JWKS can't be fetched, or a kid is unknown inside the one-minute refetch throttle;
+- the attested run used the pipeline from another repository (a renamed `js-spec-strict-dad`: this waits, it never turns into a signed fail);
+- the attested merge commit sits on an older base than the reviewed `BS` (main moved: close and reopen the PR, or push);
 - `trusted-pipeline.json` is missing or malformed, or the attested pipeline SHA (of the attested run, or of a newer run) isn't in it or is revoked;
 - GitHub doesn't say which runner ran a required job, or the pipeline file at the attested SHA can't be read;
 - the patch-id of the diff can't be computed (an `error` status);
@@ -176,7 +192,7 @@ Anything uncertain means **no**. Each case has its own test.
 - no run has started since the base was last set, or no run exists at all, but only for the first `missingCiMinutes` (20).
 
 **Signed fail:**
-- **`cireason=failed`, CLI not run:** another PR shares the head; a run for H carries an attestation for another PR; no run has a valid attestation (after `missingCiMinutes`) or a newer run has none; the merge commit isn't `[base ancestor, H]`; a run failed; the attested run came from another repository or before T; a reference isn't exactly `strict-dad.yml` at the attested SHA; the attested pipeline has no Attest job (pre-v4); a required job is missing, skipped, failed or ran on a self-hosted runner; the attestation artifact is malformed.
+- **`cireason=failed`, CLI not run:** another PR shares the head; a run for H carries an attestation for another PR; no run has a valid attestation (after `missingCiMinutes`) or a newer run has none; the merge commit isn't `[BS, H]` (and its first parent isn't even an ancestor of `BS`); a run failed; the attested run came from another repository or before T; a reference isn't exactly `strict-dad.yml` at the attested SHA; the attested pipeline has no Attest job (pre-v4); a required job is missing, skipped, failed or ran on a self-hosted runner; the attestation artifact is malformed.
 - **`verdict=fail`:** something can't be inspected (the 300-file compare cap, a diff over `maxDiffKB` or one GitHub won't send, a changed text file without a patch that the diff doesn't mark as binary, a truncated file tree); the same tree or the same patch-id already failed against that base; more than 40 findings, or a critical/high one anywhere in the list (every finding is validated and counted before any are trimmed for display); or the CLI errors, times out, or answers without exactly one well-formed verdict block with this run's nonce.
 
 **Infrastructure failure isn't a verdict.** A reviewer crash (GitHub down mid-review, a write refused, the ledger unsaveable) leaves an `error` status and nothing final in the ledger. A signed comment that didn't post is re-sent.
@@ -194,7 +210,10 @@ Anything uncertain means **no**. Each case has its own test.
   - The token goes in as an `http.extraheader` through `GIT_CONFIG_*` environment variables only.
   - Global and system git config are skipped, symlinks check out as plain files, and LFS downloads nothing.
   - `.git`, `.claude/`, `CLAUDE.md`, `CLAUDE.local.md` and `.mcp.json` are deleted before the model starts.
-- **The CLI:** the newest VS Code extension's `claude.exe` by version number, or `claudePath`. Prompt on stdin, cwd = the checkout, no shell, the whole process tree killed after `timeoutMinutes`. The exact arguments:
+- **The CLI:** the newest VS Code extension's `claude.exe` by version number, or `claudePath`. Prompt on stdin, no shell, the whole process tree killed after `timeoutMinutes`.
+  - **Its working folder is a fresh, empty temp folder, never the checkout.** The checkout is passed with `--add-dir <checkout>` and named in the prompt, and the read-only tools are told to stay inside it.
+  - Why: the checkout holds files the PR controls, and Windows programs can find a bare-named tool (`git`, `rg`, `node`) in the current folder before PATH. Node's own `execFile('git')` didn't (checked: a `git.exe` placed in the cwd wasn't run), but `claude.exe` isn't Node and may start tools or `cmd.exe` its own way, so it isn't ruled out. An empty folder has nothing to find.
+  - The exact arguments:
 
 ```
 claude.exe -p --output-format json --input-format text
@@ -205,6 +224,7 @@ claude.exe -p --output-format json --input-format text
   --strict-mcp-config --mcp-config {"mcpServers":{}} --setting-sources ""
   --no-session-persistence --disable-slash-commands --no-chrome
   --system-prompt <Strict Dad's reviewer rules>
+  --add-dir <the checkout>
   [--model <config.model>] [--effort <config.effort>]
 ```
 
@@ -219,12 +239,18 @@ claude.exe -p --output-format json --input-format text
 
 ## Setup
 
-1. `node tools/enable-access.mjs --apply` (once).
-2. Merge this repo's `main`.
-3. Create `%USERPROFILE%\.jsspec\trusted-pipeline.json` with that merge commit, `{ "shas": ["<sha of main>"] }`. Later merges are appended by IDM.
-4. Switch `self-test.yml` to call `Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, since a PR's own copy is never trusted. Until then this repo's PRs can't get a CI pass from the reviewer. It uses the PR's own copy only so the pipeline could be tested before it existed on `main`.
-5. Add the caller to each repo with `node tools/install-caller.mjs <repo> --write <checkout>`, one PR each. Keep the job id `strict-dad`. The caller grants `contents: read`, `statuses: write` and `id-token: write` (the last one only reaches the `Attest` job) and passes no inputs. Those PRs are `cireason=self-change` by design; Jess signs them off in IDM.
-6. Start `START-STRICT-DAD.bat`. Needs Node 22+, `gh auth login`, and the Claude Code extension signed in.
+Once: `node tools/enable-access.mjs --apply`. Then the day-one path (the same words as IDM's README):
+
+(a) Hand-merge feature/strict-dad on GitHub (merge commit M1), and IDM #23. Do this before IDM's first real start, or acknowledge the "landed outside IDM" alerts afterwards.
+(b) In IDM, use "Trust this commit…" on M1. Never use a refs/pull/*/merge SHA. Before seeding, pause Strict Dad or re-run CI on heads that failed while @main didn't exist.
+(c) Open a PR switching self-test.yml to @main. Strict Dad signs it with cireason=self-change. Sign it off and merge it in IDM, then answer the trust prompt for M2.
+(d) Add the caller workflow to each repo, one PR each, signed off in IDM.
+
+Notes for those steps:
+- Strict Dad never signs a pass for this repo's day-one PR: `self-test.yml` still calls `./.github/workflows/strict-dad.yml`, so its attested pipeline SHA is the PR's own merge commit, which is never trusted. That PR waits (pending, nothing signed); it is hand-merged in (a).
+- (c) is tested (`tests/reviewer.test.mjs`, "final 1(c)"): with M1 trusted, the `@main` run attests `job_workflow_sha` = M1 and the PR is signed `verdict=pass ci=fail cireason=self-change wf=M1`.
+- For (d), `node tools/install-caller.mjs <repo> --write <checkout>` writes the caller. Keep the job id `strict-dad`. The caller grants `contents: read`, `statuses: write` and `id-token: write` (the last one only reaches the `Attest` job) and passes no inputs. Those PRs are `cireason=self-change` by design.
+- Start `START-STRICT-DAD.bat`. Needs Node 22+, `gh auth login` with a token that has the **`repo` and `workflow` scopes** (`gh auth refresh -s repo,workflow`), and the Claude Code extension signed in.
 
 | Setting | Default | |
 | --- | --- | --- |

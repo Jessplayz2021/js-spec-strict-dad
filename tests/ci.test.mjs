@@ -321,3 +321,31 @@ test('C6: an attested pipeline version without the Attest job (pre-v4) is refuse
   assert.equal(r.temporary, true);
   assert.match(r.reason, /couldn't read the Strict Dad pipeline/);
 });
+// ---------- final round ----------
+
+test('final 2: the attested merge commit must sit exactly on the reviewed base SHA; an older base waits', async () => {
+  const OLD = 'd'.repeat(40);
+  const r = await check(client({ mergeParents: [OLD, H], ancestor: 'ahead' }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /main moved since the last Strict Dad run: close and reopen the PR/);
+  assert.equal((await check(client({ mergeParents: [BS, H] }))).pass, true);
+  assert.equal((await check(client({ mergeParents: [OLD, H], ancestor: 'diverged' }))).temporary, false, 'not an ancestor at all: a refusal');
+});
+
+test('final 4: a job_workflow_ref with the pipeline path in another repo (a rename) waits; the caller\'s own repo is still a refusal', async () => {
+  const renamed = `${ME}/js-spec-strict-dad-v2/.github/workflows/strict-dad.yml@refs/heads/main`;
+  let r = await check(client({ artifacts: { 7: att(run(), { job_workflow_ref: renamed }) } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.equal(r.missing, undefined);
+  assert.match(r.reason, /js-spec-strict-dad-v2.*Renaming js-spec-strict-dad isn't supported: rename it back/);
+  // A newer run from the renamed repo also waits.
+  const older = run({ id: 1 });
+  const newer = run({ id: 2, created_at: '2026-12-01T11:00:00Z', updated_at: '2026-12-01T11:05:00Z' });
+  r = await check(client({ runs: [older, newer], artifacts: { 1: att(older), 2: att(newer, { job_workflow_ref: renamed }) } }));
+  assert.equal(r.temporary, true);
+  // The caller's own strict-dad.yml (a rigged caller's plain job) is a genuine refusal.
+  r = await check(client({ artifacts: { 7: att(run(), { job_workflow_ref: `${REPO}/.github/workflows/strict-dad.yml@refs/pull/5/merge` }) } }));
+  assert.equal(r.temporary, false);
+});

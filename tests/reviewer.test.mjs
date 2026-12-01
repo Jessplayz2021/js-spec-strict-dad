@@ -43,7 +43,7 @@ const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletion
  * A fake GitHub. `prs`: repo -> [pr]; `prView(repo, n, callNo)` can override GET /pulls/n;
  * `runs`: head -> [run] (default one good run); `files`, `diffs`: head -> value; `pkgs`: ref -> text|null.
  */
-function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null, timeline = [], attest = null, trees = {}, modes = {}, treeTruncated = false } = {}) {
+function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jobs = JOBS, jobsBy = {}, files = {}, diffs = {}, pkgs = {}, compareStatus = 200, contentsStatus = 200, sharers = {}, olderMain = false, reviewPost = null, timeline = [], attest = null, trees = {}, modes = {}, treeTruncated = false, mergeBaseOf = null, ancestors = [] } = {}) {
   const written = { statuses: [], reviews: [] };
   const views = {};
   // Attestations (V4-3): every listed run gets a genuine one, signed with the demo key, unless
@@ -78,6 +78,7 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
     }],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})/, (c, m) => {
       if (m[2] === m[3]) return { json: { status: 'identical', files: [] } }; // the merge commit's base vs the base head
+      if (ancestors.includes(m[2]) && c.headers.Accept !== 'application/vnd.github.diff' && !/[?&]per_page=/.test(c.search)) return { json: { status: 'ahead', files: [] } };
       if (compareStatus !== 200) return { status: compareStatus };
       if (c.headers.Accept === 'application/vnd.github.diff') return { text: diffs[m[3]] ?? 'diff --git a/lib/a.mjs b/lib/a.mjs\n+export const a = 1;\n', headers: { 'content-type': 'text/plain' } };
       return { json: { files: files[m[3]] ?? [FILE] } };
@@ -91,8 +92,9 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
       const r = runsSeen.get(`${m[1]}:${m[2]}`);
       const p = r && (repos[m[1]] ?? []).find((x) => x.head.sha === r.head_sha);
       if (!r || !p) return { json: { total_count: 0, artifacts: [] } };
-      const mergeSha = mergeShaFor(`${r.head_sha}:${p.base.sha}`);
-      merges.set(mergeSha, [p.base.sha, r.head_sha]);
+      const mb = mergeBaseOf?.(r) ?? p.base.sha;
+      const mergeSha = mergeShaFor(`${r.head_sha}:${mb}`);
+      merges.set(mergeSha, [mb, r.head_sha]);
       const claims = attestationClaims({ repo: `${ME}/${m[1]}`, pr: p.number, baseRef: p.base.ref, headRef: p.head.ref, runId: r.id, wf: r.referenced_workflows?.[0]?.sha ?? WF, mergeSha, iat: Date.parse(r.created_at) });
       const jwt = attest ? attest(r, claims, p) : signAttestation(claims);
       if (jwt === null) return { json: { total_count: 0, artifacts: [] } };
@@ -797,4 +799,115 @@ test('v3: a timeline read error is temporary (nothing signed)', async (t) => {
   await once(ctx);
   assert.equal(ctx.w.written.reviews.length, 0);
   assert.match(ctx.w.written.statuses.at(-1).body.description, /timeline/);
+});
+
+// ---------- final round ----------
+
+test('final 1(c): the PR switching self-test.yml to @main is signed cireason=self-change once M1 is trusted', async (t) => {
+  const repo = 'js-spec-strict-dad';
+  const M1 = SHA('1');
+  const files = { [SHA('a')]: [{ filename: '.github/workflows/self-test.yml', status: 'modified', additions: 1, deletions: 1, changes: 2, patch: '-    uses: ./.github/workflows/strict-dad.yml\n+    uses: Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@main' }] };
+  const selfRun = (over = {}) => run(SHA('a'), { repo, path: '.github/workflows/self-test.yml', referenced_workflows: [{ path: `${ME}/${repo}/.github/workflows/strict-dad.yml@main`, sha: M1 }], ...over });
+  const w = world({ repos: { [repo]: [pr({ repo, ref: 'switch-self-test' })] }, runs: { [SHA('a')]: [selfRun()] }, files });
+  const ctx = setup(t, { w, trustedShas: () => new Set([M1]) });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1, 'the AI reviews it');
+  const m = verifyMarker(lastReview(w), KEY, { repo: `${ME}/${repo}`, pr: 5, head: SHA('a'), base: 'main' });
+  assert.equal(m.ok, true, m.reason);
+  assert.equal(m.verdict, 'pass');
+  assert.equal(m.ci, 'fail');
+  assert.equal(m.cireason, 'self-change');
+  assert.equal(m.wf, M1, 'the signed wf is the trusted M1');
+  assert.equal(w.written.statuses.at(-1).body.description, 'AI passed; changes its own checks: Jess decides in IDM');
+  // The day-one PR itself (self-test.yml still uses ./ : its pipeline SHA is the PR merge commit,
+  // never trusted) is never signed: it waits.
+  const MERGE = SHA('c');
+  const w2 = world({ repos: { [repo]: [pr({ repo, ref: 'feature/strict-dad' })] }, runs: { [SHA('a')]: [selfRun({ referenced_workflows: [{ path: `${ME}/${repo}/.github/workflows/strict-dad.yml@refs/pull/5/merge`, sha: MERGE }] })] } });
+  const ctx2 = setup(t, { w: w2, trustedShas: () => new Set([M1]) });
+  await once(ctx2);
+  assert.equal(w2.written.reviews.length, 0);
+  assert.equal(ctx2.ledger.has(ledgerKey(`${ME}/${repo}`, 5, SHA('a'), 'main')), false);
+  assert.match(w2.written.statuses.at(-1).body.description, /trusted-pipeline\.json/);
+});
+
+test('final 2: main moved -> re-review; it waits for a run on the new base, then signs a new tuple with the new basesha', async (t) => {
+  const OLD = BS;
+  const NEW = SHA('d');
+  const ledger = new Ledger(null);
+  const ctx = setup(t, { w: world(), ledger });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  assert.equal(ledger.final(K()).basesha, OLD);
+  // main moved to NEW; the only run is still the one built on OLD.
+  const moved = { repos: { 'js-spec-hub': [pr({ baseSha: NEW })] }, ancestors: [OLD], mergeBaseOf: () => OLD };
+  const w2 = world(moved);
+  const ctx2 = setup(t, { w: w2, ledger });
+  await once(ctx2);
+  assert.equal(w2.written.reviews.length, 0, 'nothing signed while the attested merge commit is on the old base');
+  assert.match(w2.written.statuses.at(-1).body.description, /moved since the last Strict Dad run/);
+  assert.equal(ledger.history(K()).length, 1);
+  // Close/reopen: a new run whose merge commit sits on NEW.
+  const w3 = world({ ...moved, mergeBaseOf: () => NEW, runs: { [SHA('a')]: [run(SHA('a'), { created_at: '2026-12-01T11:00:00Z' })] } });
+  const ctx3 = setup(t, { w: w3, ledger });
+  await once(ctx3);
+  assert.equal(ctx3.runs.length, 1, 'a new base SHA is a new diff: a new AI review');
+  assert.equal(ledger.history(K()).length, 2);
+  const m = verifyMarker(lastReview(w3), KEY, expectFor());
+  assert.equal(m.ok, true, m.reason);
+  assert.equal(m.basesha, NEW);
+  assert.equal(m.verdict, 'pass');
+  const old = verifyMarker(lastReview(ctx.w), KEY, expectFor());
+  assert.equal(old.basesha, OLD);
+  assert.notEqual(ledger.final(K()).basesha, old.basesha, 'the old marker no longer matches the final ledger tuple (/api/verify: ledger-mismatch)');
+  // Nothing changed since: not reviewed again.
+  const ctx4 = setup(t, { w: world({ ...moved, mergeBaseOf: () => NEW }), ledger });
+  await once(ctx4);
+  assert.equal(ctx4.runs.length, 0);
+  assert.equal(ctx4.w.written.reviews.length, 0);
+});
+
+test('final 3: a newer run on a newly trusted pipeline (M2) re-signs the key with the AI verdict kept and no AI run; a retired M1 waits', async (t) => {
+  const M2 = SHA('2');
+  const ledger = new Ledger(null);
+  const ctx = setup(t, { w: world(), ledger });
+  await once(ctx);
+  assert.equal(ledger.final(K()).wf, WF);
+  const onM2 = run(SHA('a'), { id: 4242, created_at: '2026-12-01T11:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: M2 }] });
+  const w2 = world({ runs: { [SHA('a')]: [run(SHA('a')), onM2] } });
+  const ctx2 = setup(t, { w: w2, ledger, trustedShas: () => new Set([WF, M2]) });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 0, 'same commit and base: no new AI roll');
+  assert.equal(ledger.history(K()).length, 2);
+  const m = verifyMarker(lastReview(w2), KEY, expectFor());
+  assert.equal(m.ok, true, m.reason);
+  assert.equal(m.wf, M2);
+  assert.equal(m.verdict, 'pass');
+  assert.equal(m.ci, 'pass');
+  assert.match(lastReview(w2), /re-signed for a newer pipeline run/);
+  // M1 retired while the only run is on M1: re-checked, nothing signed, it waits.
+  const ledger2 = new Ledger(null);
+  const ctxA = setup(t, { w: world(), ledger: ledger2 });
+  await once(ctxA);
+  const wB = world();
+  const ctxB = setup(t, { w: wB, ledger: ledger2, trustedShas: () => new Set([M2]) });
+  await once(ctxB);
+  assert.equal(wB.written.reviews.length, 0);
+  assert.equal(ledger2.history(K()).length, 1);
+  assert.match(wB.written.statuses.at(-1).body.description, /trusted-pipeline\.json/);
+});
+
+test('final 6: the CLI runs in an empty temp folder, gets the checkout with --add-dir, and the prompt names it', async (t) => {
+  let seen = null;
+  const runImpl = async (opts) => {
+    seen = { cwd: opts.cwd, entries: fs.readdirSync(opts.cwd), args: opts.args };
+    return verdictRun(PASS)(opts);
+  };
+  const ctx = setup(t, { run: runImpl });
+  await once(ctx);
+  assert.ok(seen, 'the CLI ran');
+  assert.notEqual(seen.cwd, 'C:/tmp/co');
+  assert.deepEqual(seen.entries, [], 'its working folder is empty');
+  assert.equal(fs.existsSync(seen.cwd), false, 'and removed afterwards');
+  assert.equal(seen.args[seen.args.indexOf('--add-dir') + 1], 'C:/tmp/co');
+  assert.match(ctx.runs[0].prompt, /checkout of that commit is in this folder .*C:\/tmp\/co/);
 });

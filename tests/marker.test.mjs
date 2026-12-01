@@ -114,11 +114,23 @@ test('ledger: the final entry is the whole signed tuple; a different tuple is re
   assert.equal(l.final(k).result, 'fail', 'display only: not a plain pass');
   l.record(k, T()); // same tuple again: nothing happens
   assert.equal(l.history(k).length, 1);
-  for (const over of [{ verdict: 'fail' }, { ci: 'pass', cireason: 'none' }, { wf: 'f'.repeat(40) }, { basesha: 'a'.repeat(40) }]) {
+  for (const over of [{ verdict: 'fail' }, { ci: 'pass', cireason: 'none' }]) {
     assert.throws(() => l.record(k, T(over)), /different result is already signed/, JSON.stringify(over));
   }
+  // Final round: a new context is a re-review. Another pipeline with the same base SHA may only
+  // re-sign the CI fields (the AI verdict stands); a new base SHA may carry a new verdict.
+  assert.throws(() => l.record(k, T({ wf: 'f'.repeat(40), verdict: 'fail' })), /AI verdict for this commit and base SHA is final/);
+  l.record(k, T({ wf: 'f'.repeat(40), ci: 'pass', cireason: 'none' }));
+  assert.equal(l.history(k).length, 2);
+  assert.equal(l.final(k).wf, 'f'.repeat(40));
+  assert.equal(l.final(k).result, 'pass');
+  l.record(k, T({ wf: 'f'.repeat(40), ci: 'pass', cireason: 'none', basesha: 'a'.repeat(40), verdict: 'fail' }));
+  assert.equal(l.history(k).length, 3);
+  assert.equal(l.final(k).basesha, 'a'.repeat(40));
+  assert.throws(() => l.record(k, T({ wf: 'f'.repeat(40), ci: 'pass', cireason: 'none', basesha: 'a'.repeat(40), verdict: 'pass' })), /different result is already signed/, 'same context: still final');
   const reloaded = new Ledger(file);
-  assert.equal(reloaded.final(k).cireason, 'self-change', 'persists');
+  assert.equal(reloaded.history(k)[0].cireason, 'self-change', 'persists');
+  assert.equal(reloaded.final(k).verdict, 'fail');
   assert.equal(reloaded.clear(k, { who: 'test' }), true);
   assert.equal(reloaded.has(k), false);
   const audit = fs.readFileSync(path.join(dir, 'ledger-audit.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x));
@@ -209,6 +221,10 @@ test('trusted-pipeline.json: the only source of trusted SHAs; missing or malform
   assert.deepEqual([...readTrustedShas(file)], [WF, 'a'.repeat(40)]);
   assert.match(trustedPipelinePath({}).replace(/\\/g, '/'), /\/\.jsspec\/trusted-pipeline\.json$/);
   assert.equal(trustedPipelinePath({ STRICT_DAD_TRUSTED_PIPELINE: 'X' }), 'X');
+  // Final round: IDM's name works too; both set to different files fails closed.
+  assert.equal(trustedPipelinePath({ JSSPEC_TRUSTED_PIPELINE: 'Y' }), 'Y');
+  assert.equal(trustedPipelinePath({ STRICT_DAD_TRUSTED_PIPELINE: 'C:/a/t.json', JSSPEC_TRUSTED_PIPELINE: 'c:/A/T.json' }, 'win32'), 'C:/a/t.json', 'the same file (Windows ignores case)');
+  assert.throws(() => trustedPipelinePath({ STRICT_DAD_TRUSTED_PIPELINE: 'X', JSSPEC_TRUSTED_PIPELINE: 'Y' }), /both set and name different files/);
 });
 
 test('round 5 (C6): "revoked" always loses; it is optional and checked like "shas"', (t) => {

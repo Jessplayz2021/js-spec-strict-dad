@@ -122,3 +122,11 @@ test('parseOutput: errors, missing results and log noise', () => {
   assert.equal(parseOutput(`some log line\n${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok' })}`).text, 'ok');
   assert.equal(parseOutput(JSON.stringify([{ type: 'system' }, { type: 'result', subtype: 'success', is_error: false, result: 'arr' }])).text, 'arr');
 });
+
+test('final 6: buildArgs passes the checkout with --add-dir (absolute paths only)', () => {
+  const dir = process.platform === 'win32' ? 'C:/tmp/co' : '/tmp/co';
+  const a = buildArgs({ checkoutDir: dir });
+  assert.equal(a[a.indexOf('--add-dir') + 1], dir);
+  assert.equal(buildArgs().includes('--add-dir'), false);
+  assert.throws(() => buildArgs({ checkoutDir: 'relative/co' }), /absolute/);
+});

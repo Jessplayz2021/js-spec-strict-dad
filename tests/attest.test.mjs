@@ -300,3 +300,13 @@ test('round 5 (IDM): the pipeline repo is an option; default Jessplayz2021/js-sp
   assert.equal(isPipelineRef(renamedRef, RENAMED), true);
   assert.equal(isPipelineRef(renamedRef), false);
 });
+
+test('final 4: verifyAttestation flags the pipeline path in another repository (otherPipelineRepo), never the caller\'s own', async () => {
+  const r = await verify(sign(claims({ job_workflow_ref: 'Jessplayz2021/JS-Spec-Strict-Dad-v2/.github/workflows/strict-dad.yml@refs/heads/main' })));
+  assert.equal(r.ok, false);
+  assert.equal(r.otherPipelineRepo, 'jessplayz2021/js-spec-strict-dad-v2');
+  const own = await verify(sign(claims({ job_workflow_ref: 'Jessplayz2021/js-spec-hub/.github/workflows/strict-dad.yml@refs/pull/5/merge' })));
+  assert.equal(own.otherPipelineRepo, undefined);
+  const otherPath = await verify(sign(claims({ job_workflow_ref: 'Jessplayz2021/x/.github/workflows/other.yml@main' })));
+  assert.equal(otherPath.otherPipelineRepo, undefined);
+});
