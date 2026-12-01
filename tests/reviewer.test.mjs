@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createGitHub } from '../lib/github.mjs';
-import { createReviewer, isAgentPr, inspectionProblems, fitBody } from '../lib/reviewer.mjs';
+import { createReviewer, isAgentPr, inspectionProblems, fitBody, processModuleLines } from '../lib/reviewer.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
 import { Ledger, ledgerKey, contentKey } from '../lib/ledger.mjs';
@@ -912,4 +912,32 @@ test('final 6: the CLI runs in an empty temp folder, gets the checkout with --ad
   assert.equal(fs.existsSync(seen.cwd), false, 'and removed afterwards');
   assert.equal(seen.args[seen.args.indexOf('--add-dir') + 1], FAKE_CHECKOUT);
   assert.ok(ctx.runs[0].prompt.includes(`checkout of that commit is in this folder (use absolute paths under it): ${FAKE_CHECKOUT}`));
+});
+
+test('option (c): a child_process import is a warning the AI review is told about, with file:line inside the fence', async (t) => {
+  const CP = ['child', '_process'].join('');
+  const diff = [
+    'diff --git a/lib/run.mjs b/lib/run.mjs',
+    'index 1111111..2222222 100644',
+    '--- a/lib/run.mjs',
+    '+++ b/lib/run.mjs',
+    '@@ -1,2 +1,3 @@',
+    ' const a = 1;',
+    `+import { execFile } from 'node:${CP}';`,
+    ' export default a;',
+    '',
+  ].join('\n');
+  assert.deepEqual(processModuleLines(diff), ['lib/run.mjs:2']);
+  assert.deepEqual(processModuleLines(diff.replace('+import', '-import')), [], 'a removed line is not a warning');
+  const ctx = setup(t, { w: world({ diffs: { [SHA('a')]: diff } }) });
+  await once(ctx);
+  const prompt = ctx.runs[0].prompt;
+  assert.match(prompt, /security check warns: this PR adds 1 line\(s\) that use Node's process-spawning module/);
+  const fence = /^(UNTRUSTED-PR-[0-9a-f]+)$/m.exec(prompt)[1];
+  const inside = prompt.split(`\n${fence}\n`)[1];
+  assert.ok(inside.includes('Lines that use the process-spawning module (security-check warning): lib/run.mjs:2'), 'the PR-controlled path stays inside the fence');
+  // No import, no warning.
+  const ctx2 = setup(t);
+  await once(ctx2);
+  assert.doesNotMatch(ctx2.runs[0].prompt, /process-spawning module/);
 });

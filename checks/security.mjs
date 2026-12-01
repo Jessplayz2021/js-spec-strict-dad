@@ -259,7 +259,11 @@ const SHELL_RULES = [
   { id: 'shell-option', re: /\bshell\s*:(?!\s*false\b)/g, msg: 'sets a child-process shell option. Use execFile/spawn with an argument list and shell: false.' },
   { id: 'shell-option', re: /\.\s*shell\s*=(?!=)/g, msg: 'sets .shell on an options object.' },
   { id: 'shell-option', on: 'strings', re: /\[\s*(["'`])shell\1\s*\]\s*=(?!=)/g, msg: 'sets ["shell"] on an options object.' },
-  { id: 'child-process', on: 'strings', re: rx(NAME.cp), msg: `uses ${NAME.cp}. Every command it runs needs a close look (execFile with an argument list, never a shell).` },
+  // Jess's decision (option c): importing the process module is a WARNING with its own finding, so
+  // it shows in the summary and the AI review is told about it. Every way of shelling out, or of
+  // loading it behind the checker's back, stays a hard fail (the rules around this one).
+  { id: 'process-module', on: 'strings', re: rx(NAME.cp), severity: 'warn', msg: `uses ${NAME.cp} (a warning). Every command it runs needs a close look: execFile/spawn with an argument list, never a shell.` },
+  { id: 'child-process', re: /\brequire\s*\(\s*(?!(["'])\s*\1\s*\)|`[^`$]*`\s*\))/g, msg: `requires a module whose name is computed (a way to load ${NAME.cp} unseen). Use a plain string literal.` },
   { id: 'child-process', re: /\bcreateRequire\b/g, msg: `uses createRequire (a way to load modules such as ${NAME.cp} without an import).` },
   { id: 'child-process', re: /\bgetBuiltinModule\s*\(/g, msg: `uses process.getBuiltinModule (a way to load ${NAME.cp} or vm without an import).` },
   { id: 'child-process', re: /\bprocess\s*(?:\.\s*(?:binding|_linkedBinding|execve|dlopen)\b|\[)/g, msg: 'uses process.binding/execve/dlopen or a computed process property.' },

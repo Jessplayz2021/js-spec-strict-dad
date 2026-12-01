@@ -47,10 +47,31 @@ test('code rules: innerHTML in every spelling, eval in every spelling, Function,
   assert.ok(!has("const s = '\\u0065';", 'unicode-escape'), 'escapes inside strings are fine');
 });
 
-test('shell rules: any shell option, child_process in any form, createRequire, exec()', () => {
+test('shell rules: any shell option, createRequire, exec() fail; importing child_process is a warning (Jess, option c)', () => {
   for (const src of ["spawn('git', [], { shell: true });", "execFile('git', [], { shell: 'bash' });", 'opts.shell = true;', "opts['shell'] = 1;", 'spawn(x, y, { shell: useShell });']) assert.ok(has(src, 'shell-option'), src);
   assert.ok(!has("execFile('git', [], { shell: false });", 'shell-option'));
-  for (const src of ["import { execFile } from 'node:child_process';", "const cp = await import('child_process');", "require('child_process');"]) assert.ok(has(src, 'child-process'), src);
+  // A literal import or require of the process module: its own warn-only finding, nothing failing.
+  for (const src of ["import { execFile } from 'node:child_process';", "const cp = await import('child_process');", "require('child_process');", "import cp from 'child_process';"]) {
+    const f = scanJs(src);
+    assert.deepEqual(f.map((x) => `${x.rule}:${x.severity}`), ['process-module:warn'], src);
+  }
+  // Every way of shelling out, or of loading it unseen, stays a hard fail.
+  const fails = [
+    ["spawn('git', ['x'], { shell: true });", 'shell-option'],
+    ["exec('ls');", 'exec'],
+    ["execSync('ls');", 'exec'],
+    ["import { createRequire } from 'node:module';", 'child-process'],
+    ["const cp = process.getBuiltinModule('node:child_process');", 'child-process'],
+    ["process.binding('spawn_sync');", 'child-process'],
+    ['process.execve(a, b);', 'child-process'],
+    ['process.dlopen(m, f);', 'child-process'],
+    ["const cp = await import('node:child_' + 'process');", 'dynamic-import'],
+    ['const cp = await import(spec);', 'dynamic-import'],
+    ["const cp = require('node:child_' + 'process');", 'child-process'],
+    ['const cp = require(name);', 'child-process'],
+  ];
+  for (const [src, rule] of fails) assert.ok(scanJs(src).some((x) => x.rule === rule && x.severity === 'fail'), `${src} -> ${rule} fail`);
+  for (const src of ["require('./x.cjs');", 'require(`./y.cjs`);']) assert.equal(has(src, 'child-process'), false, src);
   assert.ok(has("import { createRequire } from 'node:module';", 'child-process'));
   assert.ok(has('exec(`git ${x}`);', 'exec'));
   assert.equal(scanJs("spawn('cmd.exe', ['/c', x]);").find((f) => f.rule === 'shell-binary').severity, 'warn');
@@ -471,9 +492,8 @@ test('Strict Dad\'s own source passes its own code rules (the checker builds its
   const bad = [];
   for (const f of files) {
     for (const x of scanJs(fs.readFileSync(path.join(root, f), 'utf8'), { test: isTestPath(f) })) {
-      // Importing the process module is a real, intended pattern here (Strict Dad runs git and the
-      // CLI); everything else must be clean.
-      if (x.severity === 'fail' && x.rule !== 'child-process') bad.push(`${f}:${x.line} ${x.rule}`);
+      // Zero failing findings. (Importing the process module is only a warning, by Jess's decision.)
+      if (x.severity === 'fail') bad.push(`${f}:${x.line} ${x.rule}`);
     }
   }
   assert.deepEqual(bad, []);
