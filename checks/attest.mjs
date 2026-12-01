@@ -60,35 +60,75 @@ export function decodeJwt(token) {
   return { header, payload, signingInput: `${parts[0]}.${parts[1]}`, signature: b64url(parts[2]) };
 }
 
-/** Default JWKS fetch: only GitHub's JWKS URL, size-capped, with a timeout. */
+const MAX_JWKS_BYTES = 256 * 1024;
+
+/** Default JWKS fetch: only GitHub's JWKS URL, size-capped WHILE reading, with a timeout. */
 export async function fetchGithubJwks(fetchImpl = globalThis.fetch) {
   const res = await fetchImpl(JWKS_URL, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000), headers: { Accept: 'application/json', 'User-Agent': 'js-spec-strict-dad' } });
   if (!res.ok) throw new Error(`JWKS answered ${res.status}`);
-  const text = await res.text();
-  if (text.length > 256 * 1024) throw new Error('JWKS too large');
-  return JSON.parse(text);
+  const declared = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_JWKS_BYTES) throw new Error('JWKS too large');
+  if (!res.body || typeof res.body.getReader !== 'function') throw new Error('JWKS has no body');
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MAX_JWKS_BYTES) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw new Error('JWKS too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
 /**
- * Keys by kid, cached. An unknown kid triggers one refetch (at most once a minute).
- * fetchJson() -> { keys: [jwk, ...] }.
+ * Keys by kid, cached for at most `maxAgeMs` (24 h). An unknown kid triggers one refetch, at most
+ * once a minute. getKey(kid) -> the jwk, or null only when a fetch made for (or after) this kid
+ * doesn't have it. It THROWS (= "can't verify yet", temporary) when the keys can't be loaded
+ * (backing off after a failed load: 1 min, doubling up to 15 min, so 20 verifies while GitHub is
+ * down make one fetch), and when the kid is unknown but a refetch isn't allowed yet (GitHub may
+ * have just rotated its keys). fetchJson() -> { keys: [jwk, ...] }.
  */
-export function createJwksCache({ fetchJson = () => fetchGithubJwks(), now = Date.now, minRefetchMs = 60_000 } = {}) {
+export function createJwksCache({ fetchJson = () => fetchGithubJwks(), now = Date.now, minRefetchMs = 60_000, maxAgeMs = 24 * 3600_000, backoffMs = 60_000, maxBackoffMs = 15 * 60_000 } = {}) {
   let keys = null;
   let fetchedAt = -Infinity;
+  let failedAt = -Infinity;
+  let failures = 0;
+  let missed = new Set(); // kids already found missing in the current key set
   async function load() {
-    const j = await fetchJson();
-    if (!j || !Array.isArray(j.keys)) throw new Error('JWKS has no keys');
-    keys = new Map();
-    for (const k of j.keys) if (k && typeof k.kid === 'string') keys.set(k.kid, k);
+    const wait = Math.min(maxBackoffMs, backoffMs * 2 ** Math.max(0, failures - 1));
+    if (failures && now() - failedAt < wait) throw new Error('GitHub\'s keys failed to load a moment ago; trying again later');
+    let j;
+    try {
+      j = await fetchJson();
+      if (!j || !Array.isArray(j.keys)) throw new Error('JWKS has no keys');
+    } catch (err) {
+      failures += 1;
+      failedAt = now();
+      throw err;
+    }
+    const next = new Map();
+    for (const k of j.keys) if (k && typeof k.kid === 'string') next.set(k.kid, k);
+    keys = next;
     fetchedAt = now();
+    failures = 0;
+    missed = new Set();
   }
   return {
     async getKey(kid) {
-      if (!keys) await load();
+      let fresh = false;
+      if (!keys || now() - fetchedAt > maxAgeMs) { keys = null; await load(); fresh = true; }
       if (keys.has(kid)) return keys.get(kid);
-      if (now() - fetchedAt >= minRefetchMs) await load();
-      return keys.get(kid) ?? null;
+      if (fresh || missed.has(kid)) { missed.add(kid); return null; }
+      if (now() - fetchedAt < minRefetchMs) throw new Error('unknown kid, and GitHub\'s keys were refreshed less than a minute ago');
+      await load();
+      if (keys.has(kid)) return keys.get(kid);
+      missed.add(kid);
+      return null;
     },
   };
 }
@@ -156,7 +196,7 @@ export async function verifyAttestation(token, { jwks, now = Date.now(), expect 
     if (Number.isFinite(updated) && iat > updated + 10 * 60_000) return fail('iat after the run ended');
     if (!isPipelineRef(c.job_workflow_ref)) return fail('job_workflow_ref is not the Strict Dad pipeline');
     if (typeof c.job_workflow_sha !== 'string' || !SHA.test(c.job_workflow_sha)) return fail('no job_workflow_sha');
-    const refAfter = c.job_workflow_ref.slice(c.job_workflow_ref.indexOf('@') + 1);
+    const refAfter = c.job_workflow_ref.slice(c.job_workflow_ref.indexOf('@') + 1).toLowerCase();
     if (SHA.test(refAfter) && refAfter !== c.job_workflow_sha) return fail('job_workflow_ref and job_workflow_sha disagree');
     if (!expect.trusted.has(c.job_workflow_sha)) return fail(`pipeline ${c.job_workflow_sha.slice(0, 12)} is not trusted`, { untrusted: true });
 
@@ -195,17 +235,34 @@ export async function bindMergeCommit({ commit, head, isAncestorOrEqual }) {
   }
 }
 
+/**
+ * Does this strict-dad.yml (the pipeline at the attested job_workflow_sha) have the v4 Attest job?
+ * A pipeline from before v4 can't have made an attestation, so its SHA is refused even if it is
+ * still on the trusted list. Text checks only: an `attest:` job named Attest with id-token: write,
+ * the strict-dad-attest audience and the strict-dad-attestation artifact.
+ */
+export function isAttestingPipeline(yamlText) {
+  if (typeof yamlText !== 'string' || yamlText.length > 2 * 1024 * 1024) return false;
+  const job = /^ {2}attest:[ \t]*\r?\n((?: {4,}.*\r?\n|[ \t]*\r?\n)+)/m.exec(yamlText);
+  if (!job) return false;
+  const body = job[1];
+  return /^ {4}name:[ \t]*Attest[ \t]*$/m.test(body) && /^ {6}id-token:[ \t]*write[ \t]*$/m.test(body)
+    && body.includes(`audience=${AUDIENCE}`) && body.includes(`name: ${ARTIFACT_NAME}`);
+}
+
 /** The one file in a GitHub artifact zip. Throws unless it's exactly `name`, small, unencrypted and intact. */
 export function readZipEntry(buf, name = ARTIFACT_FILE, { maxBytes = MAX_JWT } = {}) {
   if (!Buffer.isBuffer(buf) || buf.length < 22 || buf.length > 1024 * 1024) throw new Error('not a small zip');
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i -= 1) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd === -1) throw new Error('no zip directory');
+  // Exactly one end-of-directory record, and it must end the file (its comment runs to the end).
+  const eocds = [];
+  for (let i = buf.length - 22; i >= 0; i -= 1) if (buf.readUInt32LE(i) === 0x06054b50) eocds.push(i);
+  if (!eocds.length) throw new Error('no zip directory');
+  if (eocds.length > 1) throw new Error('more than one zip directory');
+  const [eocd] = eocds;
+  if (eocd + 22 + buf.readUInt16LE(eocd + 20) !== buf.length) throw new Error('bad zip directory');
   const count = buf.readUInt16LE(eocd + 10);
   const cdOffset = buf.readUInt32LE(eocd + 16);
-  if (count !== 1) throw new Error(`the artifact has ${count} files, not 1`);
+  if (count !== 1 || buf.readUInt16LE(eocd + 8) !== 1) throw new Error(`the artifact has ${count} files, not 1`);
   if (cdOffset + 46 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) throw new Error('bad zip directory');
   const flags = buf.readUInt16LE(cdOffset + 8);
   const method = buf.readUInt16LE(cdOffset + 10);
@@ -219,7 +276,10 @@ export function readZipEntry(buf, name = ARTIFACT_FILE, { maxBytes = MAX_JWT } =
   if (flags & 1) throw new Error('encrypted zip');
   if (size > maxBytes || compSize > maxBytes * 2) throw new Error('file too large');
   if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('bad local header');
-  const start = localOffset + 30 + buf.readUInt16LE(localOffset + 26) + buf.readUInt16LE(localOffset + 28);
+  const localNameLen = buf.readUInt16LE(localOffset + 26);
+  if (localNameLen !== nameLen || buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8') !== entryName) throw new Error('the local file name differs from the directory');
+  if (buf.readUInt16LE(localOffset + 8) !== method) throw new Error('the local compression differs from the directory');
+  const start = localOffset + 30 + localNameLen + buf.readUInt16LE(localOffset + 28);
   const data = buf.subarray(start, start + compSize);
   if (data.length !== compSize) throw new Error('truncated zip');
   let out;

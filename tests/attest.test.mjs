@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { verifyAttestation, createJwksCache, decodeJwt, bindMergeCommit, readZipEntry, isPipelineRef, ISSUER, AUDIENCE } from '../checks/attest.mjs';
+import { verifyAttestation, createJwksCache, decodeJwt, bindMergeCommit, readZipEntry, isPipelineRef, isAttestingPipeline, fetchGithubJwks, ISSUER, AUDIENCE } from '../checks/attest.mjs';
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -85,8 +85,13 @@ test('JWKS cache: keys by kid, one refetch on an unknown kid, fetch errors fail 
   clock = 120_000;
   assert.ok(await cache.getKey(KID), 'rotated key found after one refetch');
   assert.equal(n, 2);
-  assert.equal(await cache.getKey('nope'), null, 'no second refetch within a minute');
-  assert.equal(n, 2);
+  await assert.rejects(cache.getKey('nope'), /less than a minute/, 'round 5 (C4): an unknown kid inside the throttle is "not yet", never final');
+  assert.equal(n, 2, 'no second refetch within a minute');
+  clock = 200_000;
+  assert.equal(await cache.getKey('nope'), null, 'after a refetch made for it, an unknown kid is final');
+  assert.equal(n, 3);
+  assert.equal(await cache.getKey('nope'), null, 'and stays final without refetching');
+  assert.equal(n, 3);
   const broken = createJwksCache({ fetchJson: async () => { throw new Error('network'); } });
   const r = await verifyAttestation(sign(claims()), { jwks: broken, now: NOW, expect });
   assert.equal(r.ok, false);
@@ -201,4 +206,74 @@ test('readZipEntry: exactly one attestation.jwt, intact, small', () => {
   assert.throws(() => readZipEntry(zip([{ name: 'attestation.jwt', data: jwt, crc: 1 }])), /crc/);
   assert.throws(() => readZipEntry(zip([{ name: 'attestation.jwt', data: Buffer.alloc(40000, 65) }])), /too large/);
   assert.throws(() => readZipEntry(Buffer.from('not a zip at all, definitely not')), /no zip directory/);
+});
+
+// ---------- round 5 ----------
+
+test('round 5 (C4): JWKS back-off after a failed load, keys expire after 24 h, a rotated kid inside the throttle is temporary', async () => {
+  let n = 0;
+  let clock = 0;
+  let up = false;
+  const cache = createJwksCache({ fetchJson: async () => { n += 1; if (!up) throw new Error('down'); return { keys: [jwkOf(publicKey)] }; }, now: () => clock });
+  for (let i = 0; i < 20; i += 1) await assert.rejects(cache.getKey(KID));
+  assert.equal(n, 1, '20 verifies while GitHub is down: one fetch');
+  clock = 61_000;
+  await assert.rejects(cache.getKey(KID));
+  assert.equal(n, 2, 'tries again after the back-off');
+  clock = 61_000 + 90_000;
+  await assert.rejects(cache.getKey(KID), /a moment ago/, 'the back-off doubles');
+  assert.equal(n, 2);
+  up = true;
+  clock = 61_000 + 121_000;
+  assert.ok(await cache.getKey(KID));
+  assert.equal(n, 3);
+  clock += 24 * 3600_000 + 1;
+  up = false;
+  await assert.rejects(cache.getKey(KID), /down/, 'expired keys are not used');
+  // verifyAttestation turns both into temporary.
+  const r = await verifyAttestation(sign(claims()), { jwks: cache, now: NOW, expect });
+  assert.equal(r.temporary, true);
+  // GitHub rotated to a new kid while the cache refreshed a moment ago: temporary, not "unknown kid".
+  let keys = [jwkOf(other.publicKey, 'old')];
+  let c2 = 0;
+  const rotating = createJwksCache({ fetchJson: async () => ({ keys }), now: () => c2 });
+  assert.equal((await verifyAttestation(sign(claims(), { header: { kid: 'junk' } }), { jwks: rotating, now: NOW, expect })).reason, 'unknown kid');
+  keys = [jwkOf(other.publicKey, 'old'), jwkOf(publicKey)];
+  c2 = 30_000;
+  const r2 = await verifyAttestation(sign(claims()), { jwks: rotating, now: NOW, expect });
+  assert.equal(r2.temporary, true, r2.reason);
+  c2 = 61_000;
+  assert.equal((await verifyAttestation(sign(claims()), { jwks: rotating, now: NOW, expect })).ok, true, 'found on the next refetch');
+});
+
+test('round 5 (C4): the JWKS body is capped while it is read', async () => {
+  const big = new ReadableStream({ start(c) { for (let i = 0; i < 40; i += 1) c.enqueue(new Uint8Array(10 * 1024).fill(32)); c.close(); } });
+  await assert.rejects(fetchGithubJwks(async () => new Response(big, { status: 200 })), /too large/);
+  await assert.rejects(fetchGithubJwks(async () => new Response('{}', { status: 200, headers: { 'content-length': String(10 * 1024 * 1024) } })), /too large/);
+  assert.deepEqual(await fetchGithubJwks(async () => new Response(JSON.stringify({ keys: [] }), { status: 200 })), { keys: [] });
+});
+
+test('round 5 nits: job_workflow_ref @SHA in any case must match job_workflow_sha; zip names and EOCDs must agree', async () => {
+  const up = `Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@${'F'.repeat(40)}`;
+  assert.equal((await verify(sign(claims({ job_workflow_ref: up })))).reason, 'job_workflow_ref and job_workflow_sha disagree');
+  assert.equal((await verify(sign(claims({ job_workflow_ref: `Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@${WF.toUpperCase()}` })))).ok, true);
+  const jwt = Buffer.from(sign(claims()));
+  const good = zip([{ name: 'attestation.jwt', data: jwt }]);
+  const renamed = Buffer.from(good);
+  renamed.write('evil.jwt.xxxxxx', 30);
+  assert.throws(() => readZipEntry(renamed), /local file name differs/);
+  const twoEocd = Buffer.concat([good.subarray(0, good.length - 2), Buffer.from([22, 0]), good.subarray(good.length - 22)]);
+  assert.throws(() => readZipEntry(twoEocd), /more than one zip directory/);
+  const trailing = Buffer.concat([good, Buffer.from('xx')]);
+  assert.throws(() => readZipEntry(trailing), /bad zip directory/);
+});
+
+test('round 5 (C6): isAttestingPipeline tells a v4 pipeline from an older one', () => {
+  const v4 = ['jobs:', '  tests:', '    name: Tests', '  attest:', '    name: Attest', '    permissions:', '      id-token: write', '    steps:', '      - run: curl "$URL&audience=strict-dad-attest"', '      - with:', '          name: strict-dad-attestation', ''].join(String.fromCharCode(10));
+  assert.equal(isAttestingPipeline(v4), true);
+  assert.equal(isAttestingPipeline(v4.replace('id-token: write', 'id-token: none')), false);
+  assert.equal(isAttestingPipeline(v4.replace('  attest:', '  attested:')), false);
+  assert.equal(isAttestingPipeline(v4.replace('audience=strict-dad-attest', 'audience=x')), false);
+  assert.equal(isAttestingPipeline(['jobs:', '  tests:', '    name: Tests', ''].join(String.fromCharCode(10))), false);
+  assert.equal(isAttestingPipeline(null), false);
 });

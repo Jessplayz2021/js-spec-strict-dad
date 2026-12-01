@@ -437,3 +437,10 @@ test('V4-4: test files may talk to 127.0.0.1/localhost only', () => {
   const ok = ["await fetch('http://127.0.0.1:4500/api');", "await fetch(`http://localhost:${port}/x`);", 'el.innerHTML = 1;', "new Function('return 1');"];
   for (const src of ok) assert.deepEqual(scanJs(src, { test: true }).filter((f) => f.severity === 'fail').map((f) => f.rule), [], src);
 });
+
+test('round 5: node.config.json anywhere is a self-change', () => {
+  const rules = (changes) => selfChangeFindings({ changes, basePkg: null, headPkg: null }).map((f) => f.rule);
+  assert.deepEqual(rules([{ path: 'node.config.json' }]), ['node-config-change']);
+  assert.deepEqual(rules([{ path: 'packages/a/Node.Config.json' }]), ['node-config-change']);
+  assert.deepEqual(rules([{ path: 'lib/config.json' }]), []);
+});

@@ -240,10 +240,10 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const t = typeof b.token === 'string' ? clearTokens.get(b.token) : null;
       if (t) clearTokens.delete(b.token);
       if (!t || t.key !== lk || t.exp < Date.now()) return send(res, 403, { error: 'Missing, used, expired or mismatched confirmation token. Use the Clear button on the Strict Dad page.' });
-      const content = ledger.final(lk)?.content;
+      const contents = ledger.contentKeysFor(lk);
       const ok = ledger.clear(lk, { who: 'local page' });
-      // The content-keyed fail of that review goes too, or the same files could never pass again.
-      if (ok && content) ledger.clearContent(content, { who: 'local page' });
+      // The content-keyed fails of that review (tree and patch-id) go too, or the same change could never pass again.
+      if (ok) for (const c of contents) ledger.clearContent(c, { who: 'local page' });
       return send(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Nothing in the ledger for that.' });
     }
     return send(res, 404, { error: 'Not found.' });

@@ -17,7 +17,7 @@ import { verifyMarker } from '../lib/marker.mjs';
 import { WRITE_PATHS } from '../lib/writeguard.mjs';
 import { makeLogger } from '../lib/token.mjs';
 import { fakeFetch, FAKE_TOKEN } from './helpers.mjs';
-import { demoJwks, signAttestation, zipOne, attestationClaims, mergeShaFor, treeShaFor } from '../lib/demo.mjs';
+import { demoJwks, signAttestation, zipOne, attestationClaims, mergeShaFor, treeShaFor, hostedJob, DEMO_PIPELINE_YAML } from '../lib/demo.mjs';
 
 const ME = 'Jessplayz2021';
 const SHA = (c) => c.repeat(40);
@@ -34,7 +34,7 @@ function pr({ repo = 'js-spec-hub', number = 5, sha = SHA('a'), base = 'main', b
   };
 }
 const run = (head, over = {}) => ({ id: 1000 + (parseInt(head.slice(0, 4), 16) % 9000), head_sha: head, event: 'pull_request', path: '.github/workflows/strict-dad.yml', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', head_repository: { full_name: `${ME}/${over.repo ?? 'js-spec-hub'}` }, referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over });
-const JOBS = ['Tests', 'Security', 'Attest'].map((n) => ({ name: `strict-dad / ${n}`, status: 'completed', conclusion: 'success' }));
+const JOBS = ['Tests', 'Security', 'Attest'].map((n) => hostedJob(`strict-dad / ${n}`));
 /** The reviewer's clock in these tests (the fake runs and their attestations are from this morning). */
 const NOON = Date.parse('2026-12-01T12:00:00Z');
 const FILE = { filename: 'lib/a.mjs', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '+export const a = 1;' };
@@ -110,6 +110,7 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
     }],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/git\/trees\/([0-9a-f]{40})\?recursive=1$/, (c, m) => ({ json: { sha: m[2], truncated: treeTruncated, tree: [{ path: 'package.json', mode: '100644', type: 'blob' }, { path: 'lib/a.mjs', mode: '100644', type: 'blob' }, ...Object.entries(modes).map(([path, mode]) => ({ path, mode, type: 'blob' }))] } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/actions\/runs\/(\d+)\/jobs/, (c, m) => ({ json: { jobs: jobsBy[m[2]] ?? jobs } })],
+    ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/contents\/\.github\/workflows\/strict-dad\.yml\?ref=([0-9a-f]{40})$/, () => ({ text: DEMO_PIPELINE_YAML, headers: { 'content-type': 'text/plain' } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/contents\/package\.json\?ref=([0-9a-f]{40})$/, (c, m) => {
       if (contentsStatus !== 200) return { status: contentsStatus };
       const t = Object.hasOwn(pkgs, m[2]) ? pkgs[m[2]] : PKG;
@@ -134,7 +135,7 @@ const verdictRun = (verdict) => async ({ prompt }) => {
 };
 const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]) } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const checkouts = [];
@@ -143,7 +144,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks,
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       checkout: async (opts) => { checkouts.push(opts); return { dir: 'C:/tmp/co', removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
@@ -552,11 +553,66 @@ test('a signed fail is final: no re-review, retry refused, until the ledger entr
   assert.equal(ctx.runs.length, 1, 'V4-4: the same content (tree + base) already failed: no AI run');
   assert.match(lastReview(ctx.w), /this exact content already failed/);
   assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).verdict, 'fail');
-  // The page's clear does both (server.mjs): forget the entry and its content fail.
+  // The page's clear does both (server.mjs): forget the entry and its content fails (tree and patch-id).
+  const keys = ctx.ledger.contentKeysFor(K());
+  assert.equal(keys.length, 2);
+  assert.ok(keys.includes(contentKey(`${ME}/js-spec-hub`, treeShaFor(SHA('a')), 'main')));
+  assert.ok(keys.some((k) => k.includes('|patch:')));
   ctx.ledger.clear(K());
-  assert.equal(ctx.ledger.clearContent(contentKey(`${ME}/js-spec-hub`, treeShaFor(SHA('a')), 'main')), true);
+  assert.equal(ctx.ledger.clearContent(keys[0]), true);
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1, 'the patch-id mark alone still blocks');
+  ctx.ledger.clear(K());
+  for (const k of ctx.ledger.contentKeysFor(K())) ctx.ledger.clearContent(k);
+  for (const k of keys) ctx.ledger.clearContent(k);
   await once(ctx);
   assert.equal(ctx.runs.length, 2, 'cleared: reviewed again');
+});
+
+// ---------- round 5 ----------
+
+const hunkDiff = (line, at = 1) => `diff --git a/lib/a.mjs b/lib/a.mjs\nindex 1111111..2222222 100644\n--- a/lib/a.mjs\n+++ b/lib/a.mjs\n@@ -${at},2 +${at},3 @@\n a();\n${line}\n b();\n`;
+
+test('C1: the same change with other whitespace (or line numbers) and another tree is not re-rolled after a signed fail', async (t) => {
+  const FAIL = { verdict: 'FAIL', findings: [{ severity: 'high', file: 'lib/a.mjs', line: 2, title: 't' }] };
+  const ledger = new Ledger(null);
+  const ctx = setup(t, { w: world({ diffs: { [SHA('a')]: hunkDiff('+evil();') } }), run: verdictRun(FAIL), ledger });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  const w2 = world({ repos: { 'js-spec-hub': [pr({ number: 8, sha: SHA('c') })] }, diffs: { [SHA('c')]: hunkDiff('+  evil( ) ;', 10) } });
+  const ctx2 = setup(t, { w: w2, ledger });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 0, 'same patch-id: no new AI roll');
+  assert.equal(verifyMarker(lastReview(w2), KEY, expectFor(SHA('c'), 'main', 8)).verdict, 'fail');
+  assert.match(lastReview(w2), /same patch-id/);
+  // A real change to the code is a new review.
+  const w3 = world({ repos: { 'js-spec-hub': [pr({ number: 9, sha: SHA('d') })] }, diffs: { [SHA('d')]: hunkDiff('+safe();') } });
+  const ctx3 = setup(t, { w: w3, ledger });
+  await once(ctx3);
+  assert.equal(ctx3.runs.length, 1);
+});
+
+test('C1: a patch-id that can\'t be computed is an error (retried), never a skipped check', async (t) => {
+  const ctx = setup(t, { patchId: async () => { throw new Error('git not found'); } });
+  await once(ctx);
+  assert.equal(ctx.w.written.reviews.length, 0);
+  assert.equal(ctx.ledger.has(K()), false);
+  assert.equal(ctx.runs.length, 0);
+  assert.equal(ctx.w.written.statuses.at(-1).body.state, 'error');
+});
+
+test('C2: a CI-only failure does not mark the content; the same files with green CI get their AI review', async (t) => {
+  const ledger = new Ledger(null);
+  const tree = SHA('6');
+  const ctx = setup(t, { w: world({ runs: { [SHA('a')]: [run(SHA('a'), { conclusion: 'failure' })] }, trees: { [SHA('a')]: tree } }), ledger });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 0);
+  assert.equal(verifyMarker(lastReview(ctx.w), KEY, expectFor()).cireason, 'failed');
+  assert.deepEqual(ledger.contentKeysFor(K()), [], 'no content keys on a CI-only fail');
+  const w2 = world({ repos: { 'js-spec-hub': [pr({ number: 8, sha: SHA('c') })] }, trees: { [SHA('c')]: tree } });
+  const ctx2 = setup(t, { w: w2, ledger });
+  await once(ctx2);
+  assert.equal(ctx2.runs.length, 1, 'same tree and patch, CI now green: reviewed');
 });
 
 // ---------- V4-4: content, not head ----------

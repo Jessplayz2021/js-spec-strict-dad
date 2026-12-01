@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { embed, extract, embedProblems, EMBEDS, WORKFLOW } from '../tools/embed.mjs';
 import { tmpDir } from './helpers.mjs';
+import { isAttestingPipeline } from '../checks/attest.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readRaw = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -141,6 +142,8 @@ test('only jobs that never check out or run PR code can write statuses', () => {
   assert.match(attest, /audience=strict-dad-attest/);
   assert.match(attest, /name: strict-dad-attestation/);
   assert.doesNotMatch(attest, /actions\/checkout|npm |statuses/);
+  assert.match(attest, /overwrite: true/, 'a re-run replaces the attestation instead of failing on the name');
+  assert.equal(isAttestingPipeline(fs.readFileSync(new URL('../.github/workflows/strict-dad.yml', import.meta.url), 'utf8')), true, 'the reviewer recognises this pipeline as v4 (C6)');
   assert.match(js.tests.join('\n'), /run: npm test/);
   assert.match(js.tests.join('\n'), /actions\/checkout/);
   assert.match(js.start.join('\n'), /statuses: write/);

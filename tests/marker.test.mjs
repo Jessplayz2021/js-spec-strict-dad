@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath } from '../lib/marker.mjs';
-import { Ledger, ledgerKey, contentKey } from '../lib/ledger.mjs';
-import { readTrustedShas, trustedPipelinePath } from '../lib/trust.mjs';
+import { Ledger, ledgerKey, contentKey, patchContentKey, contentKeysOf } from '../lib/ledger.mjs';
+import { readTrustedShas, readTrustPolicy, trustedPipelinePath } from '../lib/trust.mjs';
 import { tmpDir } from './helpers.mjs';
 
 const key = crypto.randomBytes(32);
@@ -209,6 +209,50 @@ test('trusted-pipeline.json: the only source of trusted SHAs; missing or malform
   assert.deepEqual([...readTrustedShas(file)], [WF, 'a'.repeat(40)]);
   assert.match(trustedPipelinePath({}).replace(/\\/g, '/'), /\/\.jsspec\/trusted-pipeline\.json$/);
   assert.equal(trustedPipelinePath({ STRICT_DAD_TRUSTED_PIPELINE: 'X' }), 'X');
+});
+
+test('round 5 (C6): "revoked" always loses; it is optional and checked like "shas"', (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'trusted-pipeline.json');
+  const A = 'a'.repeat(40);
+  fs.writeFileSync(file, JSON.stringify({ shas: [WF, A], revoked: [A] }));
+  assert.deepEqual([...readTrustedShas(file)], [WF]);
+  assert.deepEqual([...readTrustPolicy(file).revoked], [A]);
+  fs.writeFileSync(file, JSON.stringify({ shas: [WF], revoked: [WF] }));
+  assert.deepEqual([...readTrustedShas(file)], [], 'everything revoked: nothing trusted (the reviewer then waits)');
+  fs.writeFileSync(file, JSON.stringify({ shas: [WF], revoked: [] }));
+  assert.deepEqual([...readTrustedShas(file)], [WF]);
+  for (const revoked of ['x', ['main'], [WF.toUpperCase()]]) {
+    fs.writeFileSync(file, JSON.stringify({ shas: [WF], revoked }));
+    assert.throws(() => readTrustedShas(file), /revoked/, JSON.stringify(revoked));
+  }
+  fs.writeFileSync(file, String.fromCharCode(0xfeff) + JSON.stringify({ shas: [WF] }));
+  assert.deepEqual([...readTrustedShas(file)], [WF], 'a BOM is fine');
+});
+
+test('round 5 (C1): a ledger entry carries several content keys (tree and patch-id); a fail marks all; older single-key entries still load', (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'ledger.json');
+  const l = new Ledger(file);
+  const tree = contentKey('Jessplayz2021/js-spec-hub', 'c'.repeat(40), 'main');
+  const patch = patchContentKey('Jessplayz2021/js-spec-hub', '1'.repeat(40), 'main');
+  const k1 = ledgerKey('Jessplayz2021/js-spec-hub', 12, H, 'main');
+  l.record(k1, T({ verdict: 'fail', content: [tree, patch] }));
+  assert.equal(l.hasContentFail(tree), true);
+  assert.equal(l.hasContentFail(patch), true);
+  assert.equal(l.hasContentFail([contentKey('x/y', 'd'.repeat(40), 'main'), patch]), true, 'any key of a list');
+  assert.deepEqual(l.contentKeysFor(k1), [tree, patch]);
+  const k2 = ledgerKey('Jessplayz2021/js-spec-hub', 13, 'd'.repeat(40), 'main');
+  const otherTree = contentKey('Jessplayz2021/js-spec-hub', 'e'.repeat(40), 'main');
+  assert.throws(() => l.record(k2, T({ verdict: 'pass', content: [otherTree, patch] })), /exact content/, 'a new tree with the same patch-id');
+  assert.deepEqual(contentKeysOf({ content: tree }), [tree]);
+  assert.deepEqual(contentKeysOf({}), []);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { [k1]: [{ result: 'fail', ...T({ verdict: 'fail' }), content: tree }] }, contentFails: { [tree]: [{ pair: k1 }] } }));
+  assert.deepEqual(new Ledger(file).contentKeysFor(k1), [tree], 'an older single-string entry loads');
+  for (const content of [[], ['a|b'], [tree, tree, tree, tree, tree], 5]) {
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { [k1]: [{ result: 'fail', ...T({ verdict: 'fail' }), content }] } }));
+    assert.throws(() => new Ledger(file), /refusing to start/, JSON.stringify(content));
+  }
 });
 
 test('key: created once (64 hex chars), restricted, then reused', async (t) => {

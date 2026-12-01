@@ -6,10 +6,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, REQUIRED_JOBS } from '../lib/ci.mjs';
+import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, hostedRunner, REQUIRED_JOBS } from '../lib/ci.mjs';
 import { createGitHub } from '../lib/github.mjs';
 import { createJwksCache } from '../checks/attest.mjs';
-import { demoJwks, signAttestation, zipOne, attestationClaims } from '../lib/demo.mjs';
+import { demoJwks, signAttestation, zipOne, attestationClaims, hostedJob, DEMO_PIPELINE_YAML } from '../lib/demo.mjs';
 import { FAKE_TOKEN } from './helpers.mjs';
 
 const ME = 'Jessplayz2021';
@@ -28,7 +28,7 @@ const run = (over = {}) => ({
   head_repository: { full_name: REPO },
   referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: WF }], ...over,
 });
-const jobs = (...names) => (names.length ? names : ['Tests', 'Security', 'Attest']).map((n) => ({ name: `strict-dad / ${n}`, status: 'completed', conclusion: 'success' }));
+const jobs = (...names) => (names.length ? names : ['Tests', 'Security', 'Attest']).map((n) => hostedJob(`strict-dad / ${n}`));
 /** A genuine attestation for run `r` (any claim can be overridden). */
 const att = (r, over = {}) => signAttestation({ ...attestationClaims({ repo: REPO, pr: PRN, baseRef: 'main', headRef: 'feature-5', runId: r.id, wf: WF, mergeSha: MERGE, iat: Date.parse(r.created_at) + 120_000 }), ...over });
 
@@ -37,7 +37,7 @@ const att = (r, over = {}) => signAttestation({ ...attestationClaims({ repo: REP
  * mergeParents: the merge commit's parents; ancestor: the compare status of parent 0 vs the base head.
  * Any value that is an Error is thrown when read.
  */
-function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = [BS, H], ancestor = 'identical', commitPulls = [{ number: PRN, head: { sha: H } }], search = { total_count: 1, incomplete_results: false, items: [{ number: PRN }] }, pulls = {}, timeline = [] } = {}) {
+function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = [BS, H], ancestor = 'identical', commitPulls = [{ number: PRN, head: { sha: H } }], search = { total_count: 1, incomplete_results: false, items: [{ number: PRN }] }, pulls = {}, timeline = [], pipelines = {} } = {}) {
   const val = (v) => { if (v instanceof Error) throw v; return v; };
   const arts = artifacts ?? (Array.isArray(runs) ? Object.fromEntries(runs.map((r) => [r.id, att(r)])) : {});
   return {
@@ -61,7 +61,11 @@ function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = 
       if (/\/issues\/\d+\/timeline/.test(p)) return val(timeline);
       throw new Error(`unexpected ${p}`);
     },
-    async artifactZip(owner, name, id) { return zipOne(arts[id]); },
+    async artifactZip(owner, name, id) { const a = arts[id]; if (a instanceof Error) throw a; return Buffer.isBuffer(a) ? a : zipOne(a); },
+    async raw(owner, name, file, ref) {
+      if (name !== 'js-spec-strict-dad' || file !== '.github/workflows/strict-dad.yml') throw new Error(`unexpected raw ${file}`);
+      return val(Object.hasOwn(pipelines, ref) ? pipelines[ref] : DEMO_PIPELINE_YAML);
+    },
   };
 }
 const check = (c, over = {}) => verifyCi(c, { name: 'js-spec-hub', head: H, pr: PR, trusted, jwks: demoJwks, now: NOW, ...over });
@@ -249,4 +253,71 @@ test('github client: the artifact redirect is followed only to GitHub blob stora
   assert.ok(calls[0].auth, 'the API call is authenticated');
   assert.equal(calls[1].auth, undefined, 'no Authorization header to blob storage');
   await assert.rejects(gh.artifactZip(ME, 'js-spec-hub', 99), /somewhere unexpected/);
+});
+
+// ---------- round 5 ----------
+
+test('S1: Tests, Security and Attest must run on GitHub-hosted runners; a missing runner field is not a pass', async () => {
+  const selfHosted = hostedJob('strict-dad / Tests', { runner_group_name: 'Default', runner_group_id: 1, runner_name: 'attacker-box' });
+  let r = await check(client({ jobsBy: { 7: [selfHosted, ...jobs('Security', 'Attest')] } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, false);
+  assert.match(r.reason, /"strict-dad \/ Tests" in run 7 ran on a self-hosted runner/);
+  r = await check(client({ jobsBy: { 7: [...jobs('Tests', 'Attest'), hostedJob('strict-dad / Security', { labels: ['self-hosted', 'ubuntu-latest'] })] } }));
+  assert.match(r.reason, /Security" in run 7 ran on a self-hosted runner/);
+  r = await check(client({ jobsBy: { 7: [...jobs('Tests', 'Security'), hostedJob('strict-dad / Attest', { runner_group_name: 'GitHub Actions', runner_group_id: 3 })] } }));
+  assert.match(r.reason, /Attest" in run 7 ran on a self-hosted runner/);
+  r = await check(client({ jobsBy: { 7: [...jobs('Security', 'Attest'), hostedJob('strict-dad / Tests', { runner_group_name: null })] } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /didn't say which runner/);
+  assert.equal(hostedRunner(hostedJob('x')), true);
+  assert.equal(hostedRunner({ runner_group_name: 'GitHub Actions' }), true, 'no group id is fine when the group name says hosted');
+});
+
+test('C3: a newer run on a pipeline SHA that isn\'t trusted (yet) is temporary, not a signed fail', async () => {
+  const older = run({ id: 1 });
+  const newer = run({ id: 2, created_at: '2026-12-01T11:00:00Z', updated_at: '2026-12-01T11:05:00Z' });
+  const r = await check(client({ runs: [older, newer], artifacts: { 1: att(older), 2: att(newer, { job_workflow_sha: '9'.repeat(40) }) } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /newer .*\(2\) used a Strict Dad version that isn't in trusted-pipeline\.json/);
+});
+
+test('C5: a malformed attestation zip makes that run invalid (never stuck); download errors stay temporary', async () => {
+  const junk = Buffer.from('not a zip at all, just bytes...');
+  // The only run: invalid -> a signed "no valid attestation" (missing), not a wait.
+  let r = await check(client({ artifacts: { 7: junk } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, false);
+  assert.match(r.reason, /malformed attestation artifact/);
+  // Junk on an OLDER green run doesn't block a valid newer one.
+  const older = run({ id: 1 });
+  const newer = run({ id: 2, created_at: '2026-12-01T11:00:00Z', updated_at: '2026-12-01T11:05:00Z' });
+  r = await check(client({ runs: [older, newer], artifacts: { 1: junk, 2: att(newer) } }));
+  assert.equal(r.pass, true, r.reason);
+  // A wrong file name inside: invalid too.
+  r = await check(client({ artifacts: { 7: zipOne(att(run()), 'other.txt') } }));
+  assert.equal(r.temporary, false);
+  // Junk on the NEWEST run with a valid older one: a refusal, not a wait.
+  r = await check(client({ runs: [older, newer], artifacts: { 1: att(older), 2: junk } }));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, false);
+  assert.match(r.reason, /newer .*malformed/);
+});
+
+test('C6: an attested pipeline version without the Attest job (pre-v4) is refused; reading it is temporary', async () => {
+  const OLD = '7'.repeat(40);
+  const old = new Set([OLD]);
+  const r7 = run({ referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: OLD }] });
+  const v3yaml = ['jobs:', '  tests:', '    name: Tests', '  security:', '    name: Security', ''].join(String.fromCharCode(10));
+  let r = await check(client({ runs: [r7], artifacts: { 7: att(r7, { job_workflow_sha: OLD }) }, pipelines: { [OLD]: v3yaml } }), { trusted: old });
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, false);
+  assert.match(r.reason, /has no Attest job \(older than v4\)/);
+  const NEWSHA = '6'.repeat(40);
+  const r8 = run({ referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: NEWSHA }] });
+  r = await check(client({ runs: [r8], artifacts: { 7: att(r8, { job_workflow_sha: NEWSHA }) }, pipelines: { [NEWSHA]: new Error('GitHub answered 502') } }), { trusted: new Set([NEWSHA]) });
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /couldn't read the Strict Dad pipeline/);
 });

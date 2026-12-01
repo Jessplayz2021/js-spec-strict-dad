@@ -533,6 +533,7 @@ export function selfChangeFindings({ changes, basePkg, headPkg }) {
       if (/^\.github\//.test(p)) { add(p, 'workflow-change', 'changes .github/'); break; }
       if (/(?:^|\/)\.npmrc$/.test(p)) { add(p, 'npmrc-change', 'changes .npmrc'); break; }
       if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
+      if (/(?:^|\/)node\.config\.json$/i.test(p)) { add(p, 'node-config-change', 'changes node.config.json (Node can read test-runner options from it)'); break; }
     }
     if (!c.deleted) { const why = trackedBinaryReason(c.path, c.mode); if (why) add(c.path, 'tracked-binary', why); }
     if (c.deleted && isTestRelated(c.path)) add(c.path, 'test-deleted', 'deletes a test file');
