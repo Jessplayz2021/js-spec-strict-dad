@@ -209,7 +209,7 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       });
     }
     if (route === 'state' && method === 'GET') {
-      return send(res, 200, { app: APP, version: VERSION, demo, auth: auth.status(), claude: claudeInfo(), config: { dailyCap: config.dailyCap, maxDiffKB: config.maxDiffKB, timeoutMinutes: config.timeoutMinutes, pollSeconds: config.pollSeconds, repos: config.repos }, ...reviewer.snapshot() });
+      return send(res, 200, { app: APP, version: VERSION, demo, auth: auth.status(), claude: claudeInfo(), config: { dailyCap: config.dailyCap, perRepoDailyCap: config.perRepoDailyCap, concurrency: config.concurrency, maxDiffKB: config.maxDiffKB, timeoutMinutes: config.timeoutMinutes, pollSeconds: config.pollSeconds, repos: config.repos }, ...reviewer.snapshot() });
     }
     if (method !== 'POST') return send(res, 404, { error: 'Not found.' });
     // Actions: this PC only (not the phone), and only from our own page (custom header, which a
@@ -230,6 +230,18 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const b = await readJson(req);
       const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base });
       return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one (a signed result is final: clear it from the ledger first).' });
+    }
+    // Jess, on this PC: "Review next" moves ONE queued PR to the front of the queue (js-spec-idm#83).
+    // Order only: it never skips a running review, never starts more than `concurrency` and never
+    // gets past a cap. Like the Clear token, only the status page itself gets it (same-origin), on
+    // top of the app header and this-PC-only gate above; the phone gets 403. Audited (who, when).
+    if (route === 'queue/next') {
+      if (req.headers['sec-fetch-site'] !== 'same-origin') return send(res, 403, { error: 'Review next only works from the Strict Dad page on this PC.' });
+      const b = await readJson(req);
+      const r = reviewer.reviewNext({ name: b.repo, number: b.number, head: b.head, base: b.base }, { who: 'local page' });
+      if (r.ok) return send(res, 200, { ok: true, moved: r.moved });
+      const why = { 'bad-request': [400, 'Bad request.'], running: [409, 'That one is already being reviewed.'], 'not-queued': [404, 'That one isn\'t in the queue.'], 'audit-failed': [500, 'The audit log couldn\'t be written, so nothing moved.'] }[r.reason] ?? [400, 'Couldn\'t move that one.'];
+      return send(res, why[0], { error: why[1] });
     }
     // Jess, on this PC: forget a signed result so the commit is reviewed again. Two steps: the
     // status page asks for a one-time token (only a same-origin browser request gets one), then
@@ -332,7 +344,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   log.info(`\n  JS SPEC // STRICT DAD${demo ? ' (demo)' : ''}`);
   log.info(`  Status page: http://127.0.0.1:${PORT}`);
   log.info(`  GitHub:      ${a.state === 'ok' ? `signed in as ${a.login}` : a.message}`);
-  log.info(`  Reviews:     ${config.dailyCap} a day at most, one at a time, diffs up to ${config.maxDiffKB} KB`);
+  log.info(`  Reviews:     ${config.dailyCap} a day at most, ${config.concurrency === 1 ? 'one at a time' : `up to ${config.concurrency} at a time`}, diffs up to ${config.maxDiffKB} KB`);
   log.info(`  ${remoteBanner(PORT, remote)}\n`);
   if (open) openBrowser(PORT);
   return { server, reviewer, auth, close: () => { reviewer.stop(); return new Promise((r) => server.close(r)); } };

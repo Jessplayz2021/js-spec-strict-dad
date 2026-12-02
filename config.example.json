@@ -5,6 +5,7 @@
   "pollSeconds": 120,
   "dailyCap": 20,
   "perRepoDailyCap": 8,
+  "concurrency": 1,
   "maxDiffKB": 300,
   "timeoutMinutes": 15,
   "missingCiMinutes": 20,

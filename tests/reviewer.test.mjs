@@ -9,14 +9,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createGitHub } from '../lib/github.mjs';
 import { createReviewer, isAgentPr, inspectionProblems, fitBody, processModuleLines } from '../lib/reviewer.mjs';
-import { normalizeConfig } from '../lib/config.mjs';
+import { normalizeConfig, MAX_CONCURRENCY } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
-import { Ledger, ledgerKey, contentKey } from '../lib/ledger.mjs';
+import { Ledger, ledgerKey, contentKey, sameTuple } from '../lib/ledger.mjs';
 import { BEGIN, END } from '../lib/verdict.mjs';
 import { verifyMarker } from '../lib/marker.mjs';
 import { WRITE_PATHS } from '../lib/writeguard.mjs';
 import { makeLogger } from '../lib/token.mjs';
-import { fakeFetch, FAKE_TOKEN } from './helpers.mjs';
+import { fakeFetch, FAKE_TOKEN, tmpDir } from './helpers.mjs';
 import { demoJwks, signAttestation, zipOne, attestationClaims, mergeShaFor, treeShaFor, hostedJob, DEMO_PIPELINE_YAML } from '../lib/demo.mjs';
 
 const ME = 'Jessplayz2021';
@@ -139,7 +139,7 @@ const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
 /** The fake checkout folder: an absolute path on every OS (a C:/ path is not absolute on Linux). */
 const FAKE_CHECKOUT = path.join(os.tmpdir(), 'strict-dad-fake-checkout');
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const checkouts = [];
@@ -150,7 +150,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
     deps: {
       gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
-      checkout: async (opts) => { checkouts.push(opts); return { dir: FAKE_CHECKOUT, removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
+      checkout: async (opts) => { checkouts.push(opts); return checkout ? checkout(opts) : { dir: FAKE_CHECKOUT, removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
     },
   });
@@ -988,4 +988,305 @@ test('self-change blocker: a real high finding next to the self-change (pull_req
     assert.equal(m.verdict, 'fail', label);
     assert.equal(m.cireason, 'self-change', label);
   }
+});
+
+// ---------- side by side: up to `concurrency` reviews at once (js-spec-idm#83) ----------
+
+/** A fake CLI that holds every run until the test lets it go. */
+function heldRuns(answer = PASS) {
+  const held = [];
+  return {
+    run: (o) => new Promise((resolve) => { held.push(() => resolve(verdictRun(answer)(o))); }),
+    held: () => held.length,
+    releaseOne: () => held.shift()?.(),
+    releaseAll: () => { while (held.length) held.shift()(); },
+  };
+}
+async function until(cond, label = 'the condition') {
+  for (let i = 0; i < 600; i += 1) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+const hubPrs = (ns) => ns.map((n) => pr({ number: n, sha: SHA(String(n)) }));
+const radarPr = (n) => pr({ repo: 'js-spec-radar', number: n, sha: SHA(String(n)) });
+const idOf = (n, name = 'js-spec-hub') => ({ name, number: n, head: SHA(String(n)), base: 'main' });
+const numbers = (list) => list.map((j) => j.number);
+
+test('#83 config: concurrency defaults to 1, is at most 3, and anything invalid is 1', () => {
+  assert.equal(MAX_CONCURRENCY, 3);
+  assert.equal(normalizeConfig({}).concurrency, 1);
+  for (const [v, want] of [[1, 1], [2, 2], [3, 3], [4, 3], [50, 3], [0, 1], [-2, 1], [2.5, 1], ['2', 1], [null, 1], [true, 1], [NaN, 1], [Infinity, 1], [[2], 1]]) {
+    assert.equal(normalizeConfig({ concurrency: v }).concurrency, want, JSON.stringify(v));
+  }
+});
+
+test('#83 concurrency above 3 runs 3 at most; the default runs 1', async (t) => {
+  const h = heldRuns();
+  const ctx = setup(t, { w: world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3, 4, 5]) } }), run: h.run, config: { concurrency: 9 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 3, 'three CLI runs');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.held(), 3);
+  assert.equal(ctx.reviewer.snapshot().concurrency, 3);
+  assert.equal(ctx.reviewer.snapshot().runningAll.length, 3);
+  h.releaseAll();
+  await until(() => h.held() === 2, 'the last two');
+  h.releaseAll();
+  await settle(ctx.reviewer);
+  assert.equal(ctx.runs.length, 5);
+  assert.equal(setup(t).reviewer.snapshot().concurrency, 1);
+});
+
+test('#83 concurrency 2: two PRs are reviewed side by side, each its own full review (own checkout, prompt, marker)', async (t) => {
+  const h = heldRuns();
+  const dirs = [];
+  const checkout = async ({ sha }) => {
+    const dir = path.join(os.tmpdir(), `strict-dad-fake-${sha.slice(0, 6)}`);
+    dirs.push(dir);
+    return { dir, removed: [], cleanup: async () => {} };
+  };
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]) } });
+  const ctx = setup(t, { w, run: h.run, checkout, config: { concurrency: 2 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 2, 'two CLI runs at once');
+  let s = ctx.reviewer.snapshot();
+  assert.equal(s.concurrency, 2);
+  assert.deepEqual(numbers(s.runningAll), [1, 2]);
+  assert.equal(s.running.number, 1, 'the oldest stays in "running" for older readers');
+  assert.deepEqual(numbers(s.queue), [3], 'never more than concurrency');
+  assert.equal(ctx.reviewer.counts().queued, 3);
+  h.releaseAll();
+  await until(() => h.held() === 1, 'the third run');
+  s = ctx.reviewer.snapshot();
+  assert.deepEqual(numbers(s.runningAll), [3]);
+  h.releaseAll();
+  await settle(ctx.reviewer);
+
+  assert.equal(ctx.runs.length, 3);
+  assert.equal(new Set(dirs).size, 3, 'a separate temp checkout for every review');
+  for (const r of ctx.runs) {
+    const dir = r.args[r.args.indexOf('--add-dir') + 1];
+    const n = dirs.indexOf(dir) + 1;
+    assert.ok(n >= 1, 'the CLI gets its own review\'s checkout');
+    assert.ok(r.prompt.includes(dir));
+    assert.ok(r.prompt.includes(SHA(String(n))), 'and its own PR\'s head');
+    assert.equal(r.timeoutMs, 15 * 60_000, 'the same timeout');
+  }
+  assert.equal(w.written.reviews.length, 3, 'one review comment per PR');
+  for (const n of [1, 2, 3]) {
+    const posted = w.written.reviews.filter((c) => c.path.endsWith(`/pulls/${n}/reviews`));
+    assert.equal(posted.length, 1);
+    const m = verifyMarker(posted[0].body.body, KEY, { repo: `${ME}/js-spec-hub`, pr: n, head: SHA(String(n)), base: 'main' });
+    assert.equal(m.ok, true, m.reason);
+    assert.equal(m.verdict, 'pass');
+    assert.equal(ctx.ledger.history(ledgerKey(`${ME}/js-spec-hub`, n, SHA(String(n)), 'main')).length, 1);
+  }
+  assert.equal(ctx.state.reviewsToday, 3);
+});
+
+test('#83 caps under concurrency: never above the daily cap (reserved at start), and only real AI runs count', async (t) => {
+  const h = heldRuns();
+  const state = new StateStore(null);
+  const atRun = [];
+  let ctx;
+  const runner = (o) => { atRun.push(state.reviewsToday + ctx.reviewer.snapshot().reserved); return h.run(o); };
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]), 'js-spec-radar': [radarPr(4), radarPr(5)] } });
+  ctx = setup(t, { w, run: runner, state, config: { concurrency: 3, dailyCap: 2 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 2, 'two CLI runs');
+  await new Promise((r) => setTimeout(r, 30));
+  const s = ctx.reviewer.snapshot();
+  assert.equal(s.runningAll.length, 2, 'a third start would pass the cap, so it never starts');
+  assert.equal(state.reviewsToday, 2);
+  h.releaseAll();
+  const done = await settle(ctx.reviewer);
+  assert.equal(ctx.runs.length, 2);
+  assert.equal(state.reviewsToday, 2);
+  assert.equal(done.reserved, 0, 'every reservation was used or given back');
+  assert.equal(done.capped, true);
+  assert.equal(done.queue.length, 3);
+  assert.ok(Math.max(...atRun) <= 2, `count + reserved stayed within the cap (${atRun})`);
+
+  // A review that ends without an AI run (red CI) gives its place back; the next one gets it.
+  const red = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]) }, runs: { [SHA('1')]: [run(SHA('1'), { conclusion: 'failure' })] } });
+  const ctx2 = setup(t, { w: red, config: { concurrency: 3, dailyCap: 1 } });
+  const s2 = await once(ctx2);
+  assert.equal(ctx2.runs.length, 1, 'PR 1 (red CI) used no AI run; PR 2 ran; PR 3 waits for tomorrow');
+  assert.equal(ctx2.state.reviewsToday, 1);
+  assert.equal(s2.reserved, 0);
+  assert.equal(ctx2.ledger.final(ledgerKey(`${ME}/js-spec-hub`, 1, SHA('1'), 'main')).ci, 'fail');
+  assert.deepEqual(numbers(s2.queue), [3]);
+});
+
+test('#83 caps under concurrency: the per-repo cap holds too (one busy repo never gets two places past it)', async (t) => {
+  const h = heldRuns();
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]), 'js-spec-radar': [radarPr(4)] } });
+  const ctx = setup(t, { w, run: h.run, config: { concurrency: 3, perRepoDailyCap: 1 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 2, 'one hub run and one radar run');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(ctx.reviewer.snapshot().runningAll.map((r) => r.repo).sort(), ['js-spec-hub', 'js-spec-radar']);
+  h.releaseAll();
+  const s = await settle(ctx.reviewer);
+  assert.equal(ctx.runs.length, 2);
+  assert.equal(ctx.state.repoToday('js-spec-hub'), 1);
+  assert.equal(ctx.state.repoToday('js-spec-radar'), 1);
+  assert.equal(s.reserved, 0);
+  assert.deepEqual(numbers(s.queue), [2, 3]);
+});
+
+test('#83 one review per repo|PR|head at a time: no duplicate run for the same head', async (t) => {
+  const h = heldRuns();
+  const ctx = setup(t, { run: h.run, config: { concurrency: 3 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 1, 'the CLI run');
+  // Polling again, or a retry, while it runs queues nothing for that head and base.
+  await ctx.reviewer.poll();
+  assert.equal(ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' }), false);
+  let s = ctx.reviewer.snapshot();
+  assert.equal(s.queue.length, 0);
+  assert.equal(s.runningAll.length, 1);
+  // The same head against another base is another ledger key, but it still waits: never two at once.
+  assert.equal(ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'release' }), true);
+  s = ctx.reviewer.snapshot();
+  assert.equal(s.runningAll.length, 1, 'room for three, but one head is reviewed once at a time');
+  assert.equal(s.queue.length, 1);
+  h.releaseAll();
+  await settle(ctx.reviewer);
+  assert.equal(ctx.runs.length, 1, 'one AI run for the head (the PR is on main, so the other base is skipped)');
+  assert.equal(ctx.w.written.reviews.length, 1);
+});
+
+test('#83 a change to Strict Dad itself runs alone: it waits for the others, and nothing starts next to it', async (t) => {
+  const SD = 'js-spec-strict-dad';
+  const h = heldRuns();
+  const alongside = [];
+  let ctx;
+  const runner = (o) => { alongside.push(ctx.reviewer.snapshot().runningAll.map((r) => `${r.repo}#${r.number}`)); return h.run(o); };
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1]), [SD]: [pr({ repo: SD, number: 5, sha: SHA('5') })], 'js-spec-radar': [radarPr(7)] } });
+  ctx = setup(t, { w, run: runner, config: { concurrency: 3 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 1, 'the hub run');
+  await new Promise((r) => setTimeout(r, 30));
+  let s = ctx.reviewer.snapshot();
+  assert.deepEqual(s.runningAll.map((r) => r.repo), ['js-spec-hub']);
+  assert.deepEqual(s.queue.map((j) => j.repo), [SD, 'js-spec-radar'], 'the radar PR doesn\'t start past the waiting Strict Dad change');
+  h.releaseOne();
+  await until(() => h.held() === 1, 'the Strict Dad run');
+  await new Promise((r) => setTimeout(r, 30));
+  s = ctx.reviewer.snapshot();
+  assert.deepEqual(s.runningAll.map((r) => r.repo), [SD], 'alone, with room for three');
+  assert.deepEqual(s.queue.map((j) => j.repo), ['js-spec-radar']);
+  h.releaseOne();
+  await until(() => h.held() === 1, 'the radar run');
+  h.releaseAll();
+  await settle(ctx.reviewer);
+  assert.deepEqual(alongside, [['js-spec-hub#1'], [`${SD}#5`], ['js-spec-radar#7']]);
+  const m = verifyMarker(w.written.reviews.find((c) => c.path.includes(`/${SD}/`)).body.body, KEY, { repo: `${ME}/${SD}`, pr: 5, head: SHA('5'), base: 'main' });
+  assert.equal(m.cireason, 'self-change', 'the same review as always');
+});
+
+test('#83 ledger integrity under concurrency: one signed entry per key, saved whole, every marker matches it', async (t) => {
+  const dir = tmpDir(t);
+  const file = path.join(dir, 'ledger.json');
+  const ledger = new Ledger(file);
+  const state = new StateStore(path.join(dir, 'state.json'));
+  const jitter = async (o) => { await new Promise((r) => setTimeout(r, Math.floor(Math.random() * 25))); return verdictRun(PASS)(o); };
+  const all = [...[1, 2, 3].map((n) => ['js-spec-hub', n]), ...[4, 5, 6].map((n) => ['js-spec-radar', n])];
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]), 'js-spec-radar': [radarPr(4), radarPr(5), radarPr(6)] } });
+  const ctx = setup(t, { w, ledger, state, run: jitter, config: { concurrency: 3 } });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 6);
+  const reread = new Ledger(file); // throws if the saved file is damaged or the wrong shape
+  assert.equal(Object.keys(reread.entries).length, 6);
+  for (const [repo, n] of all) {
+    const key = ledgerKey(`${ME}/${repo}`, n, SHA(String(n)), 'main');
+    assert.equal(reread.history(key).length, 1, key);
+    const fin = reread.final(key);
+    assert.equal(fin.posted, true);
+    assert.equal(fin.body, null);
+    const posted = w.written.reviews.filter((c) => c.path.endsWith(`/${repo}/pulls/${n}/reviews`));
+    assert.equal(posted.length, 1);
+    const m = verifyMarker(posted[0].body.body, KEY, { repo: `${ME}/${repo}`, pr: n, head: SHA(String(n)), base: 'main' });
+    assert.equal(m.ok, true, m.reason);
+    assert.ok(sameTuple(fin, m), `${key}: the marker is the ledger's final tuple`);
+  }
+  assert.equal(new StateStore(path.join(dir, 'state.json')).reviewsToday, 6);
+});
+
+test('#83 Review next: moves one queued PR to the front, order only (running reviews and concurrency hold), audited', async (t) => {
+  const dir = tmpDir(t);
+  const ledger = new Ledger(path.join(dir, 'ledger.json'));
+  const h = heldRuns();
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3, 4]) } });
+  const ctx = setup(t, { w, ledger, run: h.run, config: { concurrency: 2 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 2, 'two CLI runs');
+  assert.deepEqual(numbers(ctx.reviewer.snapshot().queue), [3, 4]);
+
+  assert.deepEqual(ctx.reviewer.reviewNext(idOf(4), { who: 'local page' }), { ok: true, moved: true });
+  let s = ctx.reviewer.snapshot();
+  assert.deepEqual(numbers(s.queue), [4, 3]);
+  assert.deepEqual(numbers(s.runningAll), [1, 2], 'nothing running is stopped or skipped, and no third review starts');
+  // Already first: nothing moves, nothing logged. Running, unknown or malformed: refused.
+  assert.deepEqual(ctx.reviewer.reviewNext(idOf(4)), { ok: true, moved: false });
+  assert.deepEqual(ctx.reviewer.reviewNext(idOf(1)), { ok: false, reason: 'running' });
+  assert.deepEqual(ctx.reviewer.reviewNext(idOf(9)), { ok: false, reason: 'not-queued' });
+  assert.deepEqual(ctx.reviewer.reviewNext({ ...idOf(3), name: 'not-ours' }), { ok: false, reason: 'bad-request' });
+  assert.deepEqual(ctx.reviewer.reviewNext({ ...idOf(3), head: 'abc' }), { ok: false, reason: 'bad-request' });
+  assert.equal(ctx.reviewer.snapshot().runningAll.length, 2);
+
+  const audit = fs.readFileSync(path.join(dir, 'ledger-audit.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(audit.length, 1, 'one line per move');
+  assert.equal(audit[0].action, 'review-next');
+  assert.equal(audit[0].who, 'local page');
+  assert.ok(Number.isFinite(Date.parse(audit[0].at)), 'when');
+  assert.equal(audit[0].key, ledgerKey(`${ME}/js-spec-hub`, 4, SHA('4'), 'main'));
+  assert.equal(audit[0].from, 2);
+  assert.equal(audit[0].to, 1);
+
+  // When a place frees up, #4 goes before #3.
+  h.releaseOne();
+  await until(() => h.held() === 2, '#4 starting');
+  assert.deepEqual(numbers(ctx.reviewer.snapshot().runningAll), [2, 4]);
+  h.releaseAll();
+  await until(() => h.held() === 1, '#3 last');
+  h.releaseAll();
+  await settle(ctx.reviewer);
+  assert.deepEqual(ctx.checkouts.map((c) => c.sha), [SHA('1'), SHA('2'), SHA('4'), SHA('3')]);
+  assert.equal(ctx.runs.length, 4, 'every review still ran in full');
+});
+
+test('#83 Review next never gets past a cap and changes none; an audit line that can\'t be written moves nothing', async (t) => {
+  const h = heldRuns();
+  const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3, 4]), 'js-spec-radar': [radarPr(7)] } });
+  const ctx = setup(t, { w, run: h.run, config: { concurrency: 2, perRepoDailyCap: 2 } });
+  await ctx.reviewer.poll();
+  await until(() => h.held() === 2, 'hub #1 and #2');
+  const before = ctx.reviewer.snapshot();
+  assert.deepEqual(ctx.reviewer.reviewNext(idOf(4)), { ok: true, moved: true });
+  h.releaseAll();
+  await until(() => h.held() === 1, 'the radar PR');
+  // hub has used its 2 for today: #4 is first in the queue but can't start; the radar PR does.
+  let s = ctx.reviewer.snapshot();
+  assert.deepEqual(s.runningAll.map((r) => `${r.repo}#${r.number}`), ['js-spec-radar#7']);
+  assert.deepEqual(numbers(s.queue), [4, 3]);
+  h.releaseAll();
+  s = await settle(ctx.reviewer);
+  assert.equal(ctx.runs.length, 3);
+  assert.equal(ctx.state.repoToday('js-spec-hub'), 2);
+  assert.equal(s.dailyCap, before.dailyCap);
+  assert.equal(s.perRepoDailyCap, before.perRepoDailyCap);
+  assert.equal(s.concurrency, 2);
+
+  // The audit line comes first: if it can't be written, the queue stays as it was.
+  const broken = new Ledger(null);
+  broken.audit = () => { throw new Error('disk full'); };
+  const ctx2 = setup(t, { ledger: broken, w: world({ repos: { 'js-spec-hub': hubPrs([1, 2]) } }) });
+  ctx2.reviewer.pause();
+  await ctx2.reviewer.poll();
+  assert.deepEqual(ctx2.reviewer.reviewNext(idOf(2)), { ok: false, reason: 'audit-failed' });
+  assert.deepEqual(numbers(ctx2.reviewer.snapshot().queue), [1, 2]);
 });

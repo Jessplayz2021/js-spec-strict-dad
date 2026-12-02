@@ -170,7 +170,7 @@ Content-Type: application/json
 
 **What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what she can here**:
 - read the signing key;
-- drive every PC-only action (the status page's Clear, Retry and Pause, `/api/verify`, IDM's page) by sending the same requests the pages send;
+- drive every PC-only action (the status page's Clear, Retry, Pause and Review next, `/api/verify`, IDM's page) by sending the same requests the pages send;
 - edit the files under `%USERPROFILE%\.jsspec`, including `trusted-pipeline.json`.
 
 The one-time tokens and app headers only stop one-shot scripts and other websites, not a local program. Planned mitigations: PROD-01, or a separate Windows account for the reviewer and IDM (with IDM using only `/api/verify`), and Windows Hello for the actions that matter (D3). Until then, treat any local agent as able to act as Jess on this PC.
@@ -201,11 +201,19 @@ Anything uncertain means **no**. Each case has its own test.
 
 ## The local reviewer
 
-`START-STRICT-DAD.bat` (or `npm start`) opens **http://127.0.0.1:4189**: waiting, queued, running and recent results, with Pause, "Check GitHub now", Retry (errors only; the CI gate still applies) and Clear (signed results, confirmed and audited). `npm run demo` runs it on **4199** with made-up PRs, a made-up Claude and attestations signed by a throwaway demo key.
+`START-STRICT-DAD.bat` (or `npm start`) opens **http://127.0.0.1:4189**: waiting, queued, running and recent results, with Pause, "Check GitHub now", Retry (errors only; the CI gate still applies), Clear (signed results, confirmed and audited) and Review next (see below). `npm run demo` runs it on **4199** with made-up PRs, a made-up Claude and attestations signed by a throwaway demo key.
 
 - **This PC only:** every request whose socket isn't loopback (`127.0.0.1`, `::1`) is refused before anything else, whatever its `Host` header says.
 
 - **Caps:** at most `dailyCap` (20) and `perRepoDailyCap` (8) AI runs a day. Only reviews where the CLI actually ran count.
+- **Several reviews at once (`concurrency`, js-spec-idm#83):** 1 by default (one at a time, as before), at most 3; **2 is the recommended setting**. A value above 3 counts as 3, and anything that isn't a whole number from 1 up counts as 1. It changes how many PRs are reviewed side by side, never what a review is:
+  - **The same review.** Each review is still exactly one independent Claude run on one PR, with the same prompt, its own temp checkout and its own empty work folder, the same checks, the same `timeoutMinutes` and the same signed marker. Nothing is shared or shortened between reviews.
+  - **One per head.** Never two reviews at once for the same repo, PR and head commit (whatever the base).
+  - **Caps can't be overshot.** A review reserves its place under the daily and per-repo caps in the same step that checks them, as it starts. When the CLI starts, the reservation becomes the real count; when the review ends without an AI run (CI red or still running, a skip, an error), it's given back. So count plus reservations never passes a cap, however many start together.
+  - **The ledger** is written one signed entry at a time (each save is a whole-file write and rename), exactly as before.
+  - **A change to Strict Dad itself runs alone.** A PR in `js-spec-strict-dad` waits for the running reviews to finish, nothing new starts while it waits, and nothing starts next to it.
+  - **Load.** Every review runs its own Claude Code process and git checkout, so the PC needs the CPU and RAM for that many at once (watch Task Manager the first day on 2). Each review also makes its own GitHub API calls (roughly 20 to 40 core-API requests, more in a repo with many PRs, out of the 5,000 an hour on Jess's token that every app shares), so more at once spends that budget faster. The search API is only used for a repo with more than 1,000 PRs (js-spec-idm#80).
+- **Review next** (PC only, Jess): a button on each queued PR on the status page moves that one PR to the front of the queue. It only changes the order: it never stops or skips a running review, never starts more than `concurrency`, and never gets past a cap (a capped PR at the front just waits, and the next one that fits starts). Each press is a line in `data/ledger-audit.log` (`review-next`, who: `local page`, when, which PR, from which place); if that line can't be written, nothing moves. It has the same gate as Clear: this PC only (the phone gets 403), the app header, and a same-origin request from the status page itself, so a plain API call (an agent's, say) is refused. As with Clear, a program running as Jess on this PC could still imitate the page (see "What this PC only does and doesn't protect").
 - **The checkout:** `git init` + `git fetch --depth=1 origin <sha>`.
   - The token goes in as an `http.extraheader` through `GIT_CONFIG_*` environment variables only.
   - Global and system git config are skipped, symlinks check out as plain files, and LFS downloads nothing.
@@ -266,6 +274,7 @@ Notes for those steps:
 | `repos`, `skipRepos` | all `js-spec-*` + `JSspec-portfolio`; skip `js-spec-ideas` | which repos |
 | `pollSeconds` | 120 | how often to look |
 | `dailyCap`, `perRepoDailyCap` | 20, 8 | AI runs per day |
+| `concurrency` | 1 | reviews side by side, at most 3 (2 recommended); see "Several reviews at once" |
 | `maxDiffKB` | 300 | bigger diffs are a signed fail |
 | `timeoutMinutes` | 15 | the CLI is killed after this (a signed fail) |
 | `missingCiMinutes` | 20 | how long a missing run is waited for |

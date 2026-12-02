@@ -27,6 +27,7 @@ async function serve(t, overrides = {}) {
     counts: () => ({ queued: 2, reviewedToday: 3, passedToday: 2, failedToday: 1 }),
     snapshot: () => ({ paused: false, capped: false, queue: [{ repo: 'js-spec-hub', number: 1, sha: 'a'.repeat(40), title: 'Secret project' }], running: null, recent: [], reviewsToday: 3, dailyCap: 20 }),
     poll: () => calls.push('poll'), pause: () => calls.push('pause'), resume: () => calls.push('resume'), retry: () => { calls.push('retry'); return true; },
+    reviewNext: (ids, opts) => { calls.push(['reviewNext', ids, opts]); return ids.number === 1 ? { ok: true, moved: true } : ids.number === 2 ? { ok: false, reason: 'running' } : ids.number === 3 ? { ok: false, reason: 'audit-failed' } : { ok: false, reason: 'not-queued' }; },
   };
   const auth = { status: () => ({ state: 'ok', login: 'Jessplayz2021', message: '' }), connect: async () => ({ state: 'ok' }) };
   const server = createServer({ auth, reviewer, config: normalizeConfig({}), signingKey: () => KEY, log: silentLog, ...overrides });
@@ -149,6 +150,38 @@ test('/api/ledger/clear: needs the header AND a one-time token that only the pag
   assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: { ...ids, token: tok2 } })).status, 200);
   assert.equal(ledger.has(LK), false);
   assert.equal((await request(port, '/api/ledger/clear', { method: 'POST', headers: hdr, body: { ...ids, token: tok2 } })).status, 403, 'one-time');
+});
+
+test('#83 /api/queue/next (Review next): the page on this PC only; app header and same-origin needed; passes who', async (t) => {
+  const { port, calls } = await serve(t);
+  const ids = { repo: 'js-spec-hub', number: 1, head: H, base: 'main' };
+  const page = { 'X-Strict-Dad': '1', 'Sec-Fetch-Site': 'same-origin' };
+  const next = (body, headers = page) => request(port, '/api/queue/next', { method: 'POST', headers, body });
+  assert.equal((await next(ids, {})).status, 403, 'no app header');
+  assert.equal((await next(ids, { 'X-Strict-Dad': '1' })).status, 403, 'an API caller without the page\'s same-origin fetch');
+  assert.equal((await next(ids, { ...page, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await next(ids, { ...page, 'Sec-Fetch-Site': 'none' })).status, 403);
+  assert.deepEqual(calls, [], 'nothing reached the reviewer');
+  const ok = await next(ids);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json, { ok: true, moved: true });
+  assert.deepEqual(calls, [['reviewNext', { name: 'js-spec-hub', number: 1, head: H, base: 'main' }, { who: 'local page' }]]);
+  assert.equal((await next({ ...ids, number: 2 })).status, 409, 'running: never skipped');
+  assert.equal((await next({ ...ids, number: 3 })).status, 500, 'not audited, not moved');
+  assert.equal((await next({ ...ids, number: 4 })).status, 404);
+  assert.equal((await request(port, '/api/queue/next', { method: 'GET', headers: page })).status, 404);
+});
+
+test('#83 /api/queue/next from the phone (tailnet) is 403, even with the header and same-origin', async (t) => {
+  const remote = { enabled: true, hosts: ['pc.tail.ts.net'], allowedLogins: ['me@example.com'] };
+  const { port, calls } = await serve(t, { remote });
+  const r = await request(port, '/api/queue/next', { method: 'POST', headers: { Host: `pc.tail.ts.net:${port}`, 'Tailscale-User-Login': 'me@example.com', 'X-Strict-Dad': '1', 'Sec-Fetch-Site': 'same-origin' }, body: { repo: 'js-spec-hub', number: 1, head: H, base: 'main' } });
+  assert.equal(r.status, 403);
+  assert.deepEqual(calls, []);
+  // The phone can still read the page's state (read-only), with the concurrency in it.
+  const state = await request(port, '/api/state', { headers: { Host: `pc.tail.ts.net:${port}`, 'Tailscale-User-Login': 'me@example.com' } });
+  assert.equal(state.status, 200);
+  assert.equal(state.json.config.concurrency, 1);
 });
 
 test('actions are refused over the tailnet (remote), even with the header', async (t) => {
