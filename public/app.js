@@ -35,22 +35,28 @@ let paused = false;
 
 function render(s) {
   paused = s.paused;
-  $('#sub').textContent = `${s.demo ? 'Demo mode: made-up PRs, nothing is sent to GitHub. ' : ''}Reviews every new PR commit in your js-spec-* repos with read-only Claude Code, one at a time.`;
+  $('#sub').textContent = `${s.demo ? 'Demo mode: made-up PRs, nothing is sent to GitHub. ' : ''}Reviews every new PR commit in your js-spec-* repos with read-only Claude Code, ${(s.concurrency ?? 1) > 1 ? `up to ${s.concurrency} at a time (each one its own review)` : 'one at a time'}.`;
   $('#today').textContent = `${s.reviewsToday} / ${s.dailyCap}`;
-  $('#queued').textContent = String(s.queue.length + (s.running ? 1 : 0));
+  const active = s.runningAll ?? (s.running ? [s.running] : []);
+  $('#queued').textContent = String(s.queue.length + active.length);
   $('#github').textContent = s.auth.state === 'ok' ? `Signed in as ${s.auth.login}` : s.auth.message || s.auth.state;
   $('#claude').textContent = `${s.claude?.error ? s.claude.error : `Version ${s.claude?.version ?? '?'}`}${s.claude?.signingKey === false ? ' - NO SIGNING KEY, reviews are paused (see the terminal)' : ''}`;
   $('#pause').textContent = s.paused ? 'Resume' : 'Pause';
 
   const run = $('#running');
   run.replaceChildren();
-  if (s.running) run.append(prLink(s.running.repo, s.running.number), ` at ${short(s.running.sha)}: ${s.running.step} (started ${ago(s.running.startedAt)})${s.running.agent ? ' - agent PR' : ''}`);
-  else run.textContent = s.paused ? 'Paused.' : s.capped ? `Daily cap reached (${s.dailyCap}). The queue waits until tomorrow.` : 'Nothing.';
+  active.forEach((r, i) => run.append(...(i ? [el('br')] : []), prLink(r.repo, r.number), ` at ${short(r.sha)}: ${r.step} (started ${ago(r.startedAt)})${r.agent ? ' - agent PR' : ''}`));
+  if (!active.length) run.textContent = s.paused ? 'Paused.' : s.capped ? `Daily cap reached (${s.dailyCap}). The queue waits until tomorrow.` : 'Nothing.';
 
   const q = $('#queue');
   q.replaceChildren();
   if (!s.queue.length) q.append(el('li', { class: 'muted', text: 'Empty.' }));
-  for (const j of s.queue) q.append(el('li', {}, prLink(j.repo, j.number), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''}`));
+  s.queue.forEach((j, i) => {
+    // "Review next": order only (the server keeps the concurrency limit and the caps). PC only.
+    const next = i > 0 ? el('button', { type: 'button', class: 'small-btn', text: 'Review next' }) : '';
+    if (next) next.addEventListener('click', async () => { next.disabled = true; await post('/api/queue/next', { repo: j.repo, number: j.number, head: j.sha, base: j.base }); refresh(); });
+    q.append(el('li', {}, prLink(j.repo, j.number), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''} `, next));
+  });
   for (const w of s.waiting ?? []) {
     const [repo, num, head] = String(w.key).split('|');
     q.append(el('li', { class: 'muted', text: `waiting: ${repo} #${num} ${short(head)} - ${w.reason}` }));

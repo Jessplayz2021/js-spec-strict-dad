@@ -75,7 +75,7 @@ function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = 
   };
 }
 /** What the real client throws when a list runs past maxPages (a repo with more PRs than the full list reads). */
-const tooManyPages = () => Object.assign(new Error('More than 10 pages: refusing a partial list.'), { status: 507 });
+const tooManyPages = () => Object.assign(new Error('More than 10 pages: refusing a partial list.'), { status: 502, tooManyPages: true });
 const check = (c, over = {}) => verifyCi(c, { name: 'js-spec-hub', head: H, pr: PR, trusted, jwks: demoJwks, now: NOW, ...over });
 
 test('ci: one run with a valid attestation, merge commit bound, belts green -> pass with the attested wf', async () => {
@@ -442,6 +442,27 @@ test("#80: a PR list GitHub won't give (error, rate limit, partial) is temporary
   const { gh } = restWorld({ commitPages: [[pr(PRN, H)], [pr(20, H)], [pr(21, H)], [pr(22, H)]] });
   await assert.rejects(otherPrsWithHead(gh, 'js-spec-hub', H, PRN), /More than 3 pages/);
   assert.equal((await check(viaRest(gh))).temporary, true);
+});
+
+test('#83 (review of #13): only the explicit "too many pages" falls back to the search, never an HTTP status', async () => {
+  // GitHub itself answering 507 (or anything else) for the full list is temporary: no search.
+  const { gh, calls } = restWorld({ allStatus: 507, searchRoute: () => ({ json: { total_count: 1, incomplete_results: false, items: [{ number: PRN }] } }) });
+  await assert.rejects(otherPrsWithHead(gh, 'js-spec-hub', H, PRN), (err) => err.status === 507 && err.tooManyPages === false);
+  const r = await check(viaRest(gh));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.equal(searched(calls), 0, 'a 507 from GitHub never reaches the search');
+  // A fake client error that only carries status 507 (the old trigger) doesn't fall back either.
+  const old = Object.assign(new Error('More than 10 pages: refusing a partial list.'), { status: 507 });
+  let asked = 0;
+  const fake = { getAll: async (p) => { if (/state=all/.test(p)) throw old; return []; }, get: async () => { asked += 1; return { data: { total_count: 0, incomplete_results: false, items: [] } }; } };
+  await assert.rejects(otherPrsWithHead(fake, 'js-spec-hub', H, PRN), /More than 10 pages/);
+  assert.equal(asked, 0);
+  // The real client's past-maxPages error says so with the flag, and no longer with a 507.
+  const w = restWorld({ allPages: manyPages(), searchRoute: () => ({ json: { total_count: 1, incomplete_results: false, items: [{ number: PRN }] } }) });
+  await assert.rejects(w.gh.getAll(`/repos/${ME}/js-spec-hub/pulls?state=all&sort=created&direction=desc&per_page=100`, { maxPages: ALL_PRS_PAGES }), (err) => err.tooManyPages === true && err.status !== 507);
+  assert.deepEqual(await otherPrsWithHead(w.gh, 'js-spec-hub', H, PRN), []);
+  assert.equal(searched(w.calls), 1);
 });
 
 test('#80: a repo past the full list falls back to the search, checked exactly as before', async () => {
