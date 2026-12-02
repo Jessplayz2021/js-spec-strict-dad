@@ -233,6 +233,14 @@ claude.exe -p --output-format json --input-format text
 - **The PR stays inside the fence.** Everything the PR controls (base branch name, title, author, description, removed agent-file paths, file list, diff) goes between two random fence lines. Outside the fence there are only values Strict Dad made or checked.
 - **The verdict block needs this run's nonce.** It must be the one and only block, at the end, carrying a random nonce that appears only outside the fence. Anything else fails.
 - **Strict Dad reads the findings, not the model's word.** A `PASS` with a critical or high finding fails. Citations are checked against the checkout. A PR that contains Strict Dad's verdict-marker words fails, also when they're disguised (case, spaces, underscores, Unicode dashes, full-width letters, invisible characters; the text is NFKC-normalised first).
+- **Self-change is a note, not a fail.** That a PR changes its own checks (a workflow, `.npmrc`, `.gitattributes`, `node.config.json`, the npm test scripts, `engines`) is already `cireason=self-change`, flagged by the Security job, and Jess signs it off in IDM (which needs `verdict=pass`). So the prompt asks for one **info** finding ("Changes its own checks; Jess's sign-off in IDM is required") and a normal judgement of the change; anything actually harmful (`pull_request_target`, `secrets: inherit`, extra permissions, untrusted input in `run:`, weakening tests) stays high or critical.
+  - **Deterministic guard** (`isSelfChangeOnly`, lib/verdict.mjs), so this can't regress whatever the model does. A finding is shown as info instead of failing the verdict only when all of these hold:
+    - it is **high**, never critical;
+    - it cites a file Strict Dad's own self-change detection flagged with one of those config-type rules (never a deleted test or a committed binary);
+    - its **title** names the self-change category ("own checks", "self-change");
+    - its title names nothing risky (secrets, tokens, permissions, `pull_request_target`, untrusted input, skipping or weakening, shells…).
+  - A model `FAIL` whose only blocking findings were such notes becomes a pass. Any other high or critical finding still fails.
+  - The title decides, not the detail: honest details of the note list what is *not* there ("no `secrets: inherit`"), which a word list can't read, and a real problem is its own finding with its own title.
 - **One rule for every PR:** it must not weaken tests or checks.
 - **The comment is built from parsed JSON.** HTML, `@mentions`, `[` and `]`, bare links, headings and `---` rules are defused, and tokens are redacted.
 - **The service writes only two things,** both through `lib/writeguard.mjs`: the `strict-dad/ai-review` status and one `COMMENT` review.

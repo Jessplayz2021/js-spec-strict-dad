@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BEGIN, END, makeNonce, parseVerdict, markerInjection, md, renderReview, statusDescription } from '../lib/verdict.mjs';
+import { BEGIN, END, makeNonce, parseVerdict, markerInjection, md, renderReview, statusDescription, isSelfChangeOnly } from '../lib/verdict.mjs';
 import { buildPrompt } from '../lib/prompt.mjs';
 import { FAKE_TOKEN } from './helpers.mjs';
 
@@ -115,7 +115,9 @@ test('prompt: the nonce only appears outside the untrusted block, and the block 
   assert.ok(parts[2].includes(`${BEGIN} ${n}`));
   assert.match(parts[0], /untrusted data from the PR author/);
   assert.match(p, /\.github\/.*npm|\.github\//);
-  assert.match(p, /needs Jess's explicit override in IDM/);
+  assert.match(p, /severity info titled "Changes its own checks; Jess's sign-off in IDM is required"/, 'self-change: an info note, not a high finding');
+  assert.match(p, /pull_request_target, secrets: inherit, extra permissions/, 'a harmful workflow stays high/critical');
+  assert.doesNotMatch(p, /Always report each one as\s+severity high/);
   assert.match(parts[0], /Rule for every PR: it must not weaken tests or checks/, 'the rule applies to every PR, outside the fence');
   assert.ok(parts[1].includes('Base branch: main') && !parts[0].includes('Base branch'), 'the base name is PR-controlled: inside the fence');
   assert.throws(() => buildPrompt({ repo: 'r', number: 1, headSha: 'not-a-sha', diff: '', nonce: n }), /Bad prompt inputs/);
@@ -149,4 +151,53 @@ test('renderReview: findings ranked by severity with file:line, status text', ()
   assert.match(text, /CI: \*\*fail\*\*/);
   assert.match(text, /still running/);
   assert.equal(statusDescription(r), 'Failed: 1 critical, 1 medium');
+});
+
+// ---------- the self-change guard ----------
+
+// The high finding the real reviewer gave js-spec-os#4 (a caller-only PR), word for word.
+const OS4_HIGH = {
+  severity: 'high', file: '.github/workflows/strict-dad.yml', line: 1, title: 'Changes its own checks: adds a CI workflow under .github/',
+  detail: 'This PR adds a new GitHub Actions workflow that calls the Strict Dad pipeline on every pull request. Any change under .github/ changes the repo\'s own checks, so it can\'t merge on Strict Dad\'s review alone. It needs Jess\'s explicit override in IDM. The content looks right for its stated purpose: pull_request trigger, contents: read / statuses: write / id-token: write, no secrets: inherit, no inputs.',
+};
+const OS4_INFO = { severity: 'info', file: '.github/workflows/strict-dad.yml', line: 24, title: 'Reusable workflow pinned to @main, not a commit SHA', detail: 'Looks intended.' };
+const SELF = new Set(['.github/workflows/strict-dad.yml']);
+
+test('self-change guard: only a high finding that just names the self-change, on a file Strict Dad flagged, qualifies', () => {
+  assert.equal(isSelfChangeOnly(OS4_HIGH, SELF), true, 'the real js-spec-os#4 finding (its detail lists what is NOT there)');
+  assert.equal(isSelfChangeOnly({ ...OS4_HIGH, severity: 'critical' }, SELF), false, 'never critical');
+  assert.equal(isSelfChangeOnly({ ...OS4_HIGH, severity: 'medium' }, SELF), false, 'only high is touched');
+  assert.equal(isSelfChangeOnly(OS4_HIGH, new Set(['.github/workflows/other.yml'])), false, 'Strict Dad must have flagged that exact file');
+  assert.equal(isSelfChangeOnly(OS4_HIGH, new Set()), false);
+  assert.equal(isSelfChangeOnly(OS4_HIGH, null), false);
+  assert.equal(isSelfChangeOnly({ ...OS4_HIGH, file: null }, SELF), false);
+  for (const title of ['Uses pull_request_target with the PR head checked out', 'Changes its own checks: switches to pull_request_target', 'Changes its own checks and passes secrets: inherit', 'Changes its own checks: grants extra permissions', 'Self-change that skips the test job', 'Changes its own checks: untrusted title in a run: step', 'Adds a CI workflow']) {
+    assert.equal(isSelfChangeOnly({ ...OS4_HIGH, title }, SELF), false, title);
+  }
+});
+
+test('self-change guard in parseVerdict: FAIL from the self-change note alone becomes a pass; any real high still fails', () => {
+  const n = makeNonce();
+  const blockOf = (obj) => `${BEGIN} ${n}\n${JSON.stringify(obj)}\n${END} ${n}`;
+  // Old behaviour: the model reports the self-change as high and says FAIL.
+  let r = parseVerdict(blockOf({ verdict: 'FAIL', summary: 'Only the caller.', findings: [OS4_HIGH, OS4_INFO] }), n, { selfChangeFiles: SELF });
+  assert.equal(r.ok, true);
+  assert.equal(r.state, 'success');
+  assert.equal(r.selfChangeNotes, 1);
+  assert.equal(r.counts.high, 0);
+  assert.equal(r.findings.find((f) => f.selfChange).severity, 'info');
+  assert.match(r.findings.find((f) => f.selfChange).title, /Jess's sign-off in IDM is required/);
+  // Without Strict Dad's own detection agreeing, nothing changes.
+  assert.equal(parseVerdict(blockOf({ verdict: 'FAIL', findings: [OS4_HIGH] }), n).state, 'failure');
+  assert.equal(parseVerdict(blockOf({ verdict: 'FAIL', findings: [OS4_HIGH] }), n, { selfChangeFiles: new Set(['x.yml']) }).state, 'failure');
+  // A genuine high security finding next to it: still a fail.
+  const ptarget = { severity: 'high', file: '.github/workflows/strict-dad.yml', line: 3, title: 'Uses pull_request_target with the PR head checked out', detail: 'Runs PR code with secrets.' };
+  r = parseVerdict(blockOf({ verdict: 'FAIL', findings: [OS4_HIGH, ptarget] }), n, { selfChangeFiles: SELF });
+  assert.equal(r.state, 'failure');
+  assert.equal(r.counts.high, 1);
+  // A real problem dressed up as the self-change note: still high.
+  r = parseVerdict(blockOf({ verdict: 'FAIL', findings: [{ ...OS4_HIGH, title: 'Changes its own checks: switches the trigger to pull_request_target' }] }), n, { selfChangeFiles: SELF });
+  assert.equal(r.state, 'failure');
+  // The new prompt's info note, PASS: a pass as before.
+  assert.equal(parseVerdict(blockOf({ verdict: 'PASS', findings: [{ ...OS4_HIGH, severity: 'info' }] }), n, { selfChangeFiles: SELF }).state, 'success');
 });
