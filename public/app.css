@@ -47,4 +47,6 @@ p { margin: 0; line-height: 1.5; }
 .tag.success { color: var(--good); border-color: #8bd8a555; }
 .tag.failure, .tag.error { color: var(--danger); border-color: #f1787855; }
 .tag.skipped { color: var(--warning); }
+.gh-banner { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; border: 1px solid #f7bf7366; background: #2b2417; color: #f6d9a8; }
+.gh-banner:empty { display: none; }
 .small-btn { padding: 3px 9px; font-size: 12px; }

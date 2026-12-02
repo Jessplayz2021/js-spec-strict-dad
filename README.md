@@ -189,7 +189,7 @@ Anything uncertain means **no**. Each case has its own test.
 - GitHub doesn't say which runner ran a required job, or the pipeline file at the attested SHA can't be read;
 - the patch-id of the diff can't be computed (an `error` status);
 - `package.json` can't be read;
-- no run has started since the base was last set, or no run exists at all, but only for the first `missingCiMinutes` (20).
+- no run has started since the base was last set, or no run exists at all, but only for the first `missingCiMinutes` (20), or, while GitHub says Actions itself is down, up to `outageWaitHours` (6) (see "GitHub Actions outages" below).
 
 **Signed fail:**
 - **`cireason=failed`, CLI not run:** another PR shares the head; a run for H carries an attestation for another PR; no run has a valid attestation (after `missingCiMinutes`) or a newer run has none; the merge commit isn't `[BS, H]` (and its first parent isn't even an ancestor of `BS`); a run failed; the attested run came from another repository or before T; a reference isn't exactly `strict-dad.yml` at the attested SHA; the attested pipeline has no Attest job (pre-v4); a required job is missing, skipped, failed or ran on a self-hosted runner; the attestation artifact is malformed.
@@ -198,6 +198,16 @@ Anything uncertain means **no**. Each case has its own test.
 **Infrastructure failure isn't a verdict.** A reviewer crash (GitHub down mid-review, a write refused, the ledger unsaveable) leaves an `error` status and nothing final in the ledger. A signed comment that didn't post is re-sent.
 
 **`/api/verify` says `valid: false`** for anything it can't confirm. **Absence is never success.**
+
+### GitHub Actions outages
+
+On 2 December 2026 GitHub Actions had a major outage, no Strict Dad run started, and after `missingCiMinutes` Strict Dad signed final fails ("no Strict Dad workflow run for this commit") on PRs that were fine. Each one needed a fresh push. So now (js-spec-idm#85), while GitHub itself says **Actions** is down, a PR without a run keeps waiting instead:
+
+- **Where it comes from.** The JS SPEC hub's GitHub status light (`GET http://127.0.0.1:4180/api/github-status`; js-spec-hub README, "GitHub status light"), read by `lib/ghstatus.mjs`: 127.0.0.1 only (`JSSPEC_HUB_URL` may change the port, and must be exactly `http://127.0.0.1:<port>/`, or the light is never read), a plain GET with no token or cookies, no redirects followed, 1 MB cap, 2 s timeout, cached for 60 s, parsed strictly. Strict Dad never talks to githubstatus.com itself. The same file is in js-spec-radar.
+- **When it waits.** Only when the light is `degraded` or `outage` **and** the Actions part is down or slow (or listed as affected). Then a PR with no Strict Dad run (or none since its base was last set) shows **"waiting: GitHub Actions outage"** on the page and on its pending status, past `missingCiMinutes`.
+- **The ceiling.** At most `outageWaitHours` (default 6, at most 24; 0 switches the wait off), counted from when Strict Dad first saw the PR without a run. After that it is the same signed `cireason=failed` as before, outage or not.
+- **Still fail closed.** "Status unknown", a hub that's down, slow or answers anything odd, `recovering`, `ok` and any state the hub adds later all mean the normal 20-minute rule. A missing run while Actions is operational (another part of GitHub down) still fails at 20 minutes. The wait only ever turns a would-be signed fail into "not reviewed yet": it never signs a pass, never skips another check (a run that failed is still a signed fail during an outage), and changes no cap, trust list or permission. The demo never reads the hub.
+- **The banner.** While GitHub is `degraded` or `outage`, the status page shows a line at the top: "GitHub Actions is having problems: reviews may wait. Strict Dad won't fail a PR for missing CI during the outage (up to 6 h)." when Actions is the part that's down, or "GitHub is having problems: reviews may be slow." for another part. Nothing for `ok`, `recovering` or `unknown`. It comes from a read-only `github: { banner }` field on `/api/state`, behind the same gates as the rest of the page, and is shown with `textContent` in a `role="status"` line.
 
 ## The local reviewer
 
@@ -278,6 +288,7 @@ Notes for those steps:
 | `maxDiffKB` | 300 | bigger diffs are a signed fail |
 | `timeoutMinutes` | 15 | the CLI is killed after this (a signed fail) |
 | `missingCiMinutes` | 20 | how long a missing run is waited for |
+| `outageWaitHours` | 6 | while GitHub says Actions is down, how long a missing run is waited for instead (0 to 24; 0 = off); see "GitHub Actions outages" |
 | `trustedPipelineFile` | `""` (= `%USERPROFILE%\.jsspec\trusted-pipeline.json`) | the only source of trusted pipeline SHAs |
 | `claudePath`, `model`, `effort` | `""` | CLI overrides |
 

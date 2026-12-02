@@ -25,6 +25,7 @@ import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
 import { Ledger, ledgerKey, sameTuple } from './lib/ledger.mjs';
+import { createGitHubStatusReader, actionsDown, showBanner } from './lib/ghstatus.mjs';
 import crypto from 'node:crypto';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +109,17 @@ export function healthCorsAllowed(origin, remote = REMOTE_OFF) {
   return Boolean(m && remote?.enabled && remote.hosts.includes(m[1].toLowerCase()));
 }
 
+/**
+ * The status page's GitHub banner (js-spec-idm#85), from the hub's GitHub status light: a line for
+ * degraded or outage (or a state the hub adds later), null for ok, recovering and unknown. It says
+ * Strict Dad waits only when Actions itself is down, because only then does it wait.
+ */
+export function githubBanner(status, outageWaitHours) {
+  if (!showBanner(status)) return null;
+  if (actionsDown(status) && outageWaitHours > 0) return `GitHub Actions is having problems: reviews may wait. Strict Dad won't fail a PR for missing CI during the outage (up to ${outageWaitHours} h).`;
+  return 'GitHub is having problems: reviews may be slow.';
+}
+
 // ---------- GitHub sign-in (token from the GitHub CLI, memory only) ----------
 
 // ghUser: the one account Strict Dad acts as and posts its statuses as (config "ghUser"; IDM checks
@@ -153,7 +165,7 @@ export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => rea
 
 export const CLEAR_TOKEN_MS = 120_000;
 
-export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false }) {
+export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false, githubStatus = null }) {
   const clearTokens = new Map(); // one-time ledger-clear tokens: token -> { key, exp }
   const server = http.createServer(async (req, res) => {
     try {
@@ -188,6 +200,13 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
     }
   });
 
+  /** Read-only: the hub's light, cached by lib/ghstatus.mjs. No reader, or any problem: no banner. */
+  async function githubView() {
+    let status = null;
+    if (typeof githubStatus === 'function') { try { status = await githubStatus(); } catch { status = null; } }
+    return { banner: githubBanner(status, config.outageWaitHours) };
+  }
+
   async function api(req, res, url, gate) {
     const { method } = req;
     const route = url.pathname.slice('/api/'.length);
@@ -209,7 +228,8 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       });
     }
     if (route === 'state' && method === 'GET') {
-      return send(res, 200, { app: APP, version: VERSION, demo, auth: auth.status(), claude: claudeInfo(), config: { dailyCap: config.dailyCap, perRepoDailyCap: config.perRepoDailyCap, concurrency: config.concurrency, maxDiffKB: config.maxDiffKB, timeoutMinutes: config.timeoutMinutes, pollSeconds: config.pollSeconds, repos: config.repos }, ...reviewer.snapshot() });
+      const github = await githubView();
+      return send(res, 200, { app: APP, version: VERSION, demo, auth: auth.status(), claude: claudeInfo(), config: { dailyCap: config.dailyCap, perRepoDailyCap: config.perRepoDailyCap, concurrency: config.concurrency, maxDiffKB: config.maxDiffKB, timeoutMinutes: config.timeoutMinutes, pollSeconds: config.pollSeconds, outageWaitHours: config.outageWaitHours, repos: config.repos }, github, ...reviewer.snapshot() });
     }
     if (method !== 'POST') return send(res, 404, { error: 'Not found.' });
     // Actions: this PC only (not the phone), and only from our own page (custom header, which a
@@ -286,6 +306,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   let config;
   let key = null;
   let ledger;
+  let githubStatus = null; // the hub's GitHub status light; none in the demo (always unknown)
   const log = baseLog ?? makeLogger(() => [...(auth?.secrets() ?? []), ...(key ? [key.toString('hex')] : [])]);
   if (demo) {
     key = crypto.randomBytes(32); // demo only, never saved
@@ -314,6 +335,10 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     // Only config.ghUser's token (gh auth token --user): Strict Dad posts its statuses as that account.
     auth = createAuth({ ghUser: config.ghUser });
     await auth.connect();
+    // The hub's GitHub status light (js-spec-idm#85): 127.0.0.1 only, no credentials, cached 60 s.
+    const gs = createGitHubStatusReader();
+    if (gs.problem) log.warn(`  ${gs.problem}`);
+    githubStatus = gs.read;
     reviewer = createReviewer({
       config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), ledger, log,
       deps: {
@@ -324,6 +349,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
         runClaude: (opts) => runClaude(opts),
         checkout: (opts) => checkoutCommit(opts),
         fileExists: defaultFileExists,
+        githubStatus,
       },
     });
   }
@@ -333,7 +359,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     return { ...(c.error ? { error: c.error } : { version: c.version }), signingKey: Boolean(key) };
   };
   const remote = demo ? REMOTE_OFF : loadRemote();
-  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo });
+  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus });
   const PORT = port ?? (demo ? DEMO_PORT_DEFAULT : PORT_DEFAULT);
   await new Promise((resolve, reject) => {
     server.once('error', (err) => reject(err.code === 'EADDRINUSE' ? new Error(`Port ${PORT} is busy - Strict Dad is probably already running: http://127.0.0.1:${PORT}`) : err));

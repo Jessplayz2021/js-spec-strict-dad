@@ -42,6 +42,9 @@ function render(s) {
   $('#github').textContent = s.auth.state === 'ok' ? `Signed in as ${s.auth.login}` : s.auth.message || s.auth.state;
   $('#claude').textContent = `${s.claude?.error ? s.claude.error : `Version ${s.claude?.version ?? '?'}`}${s.claude?.signingKey === false ? ' - NO SIGNING KEY, reviews are paused (see the terminal)' : ''}`;
   $('#pause').textContent = s.paused ? 'Resume' : 'Pause';
+  // GitHub's own status (from the hub): a line while it's degraded or down, else empty and hidden.
+  const banner = typeof s.github?.banner === 'string' ? s.github.banner : '';
+  if ($('#gh-banner').textContent !== banner) $('#gh-banner').textContent = banner;
 
   const run = $('#running');
   run.replaceChildren();

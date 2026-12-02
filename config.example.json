@@ -9,6 +9,7 @@
   "maxDiffKB": 300,
   "timeoutMinutes": 15,
   "missingCiMinutes": 20,
+  "outageWaitHours": 6,
   "trustedPipelineFile": "",
   "reviewDrafts": false,
   "claudePath": "",

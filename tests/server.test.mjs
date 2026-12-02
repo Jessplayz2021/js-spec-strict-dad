@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { createServer, start, APP } from '../server.mjs';
+import fsp from 'node:fs/promises';
+import { createServer, start, APP, githubBanner } from '../server.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { makeMarker } from '../lib/marker.mjs';
 import { Ledger, ledgerKey } from '../lib/ledger.mjs';
@@ -211,10 +212,68 @@ test('demo mode starts on its own port, reviews made-up PRs and sends nothing an
     const port = s.server.address().port;
     const r = await request(port, '/api/state');
     assert.equal(r.json.demo, true);
+    assert.deepEqual(r.json.github, { banner: null }, 'the demo never reads the hub');
     for (let i = 0; i < 100 && s.reviewer.snapshot().recent.length < 3; i += 1) await new Promise((res) => setTimeout(res, 100));
     const states = s.reviewer.snapshot().recent.map((x) => `${x.repo}:${x.state}`).sort();
     assert.deepEqual(states, ['js-spec-hub:success', 'js-spec-matsumi:success', 'js-spec-radar:failure']);
   } finally {
     await s.close();
   }
+});
+
+// ---------- GitHub banner (js-spec-idm#85) ----------
+
+const GH = {
+  actionsDown: { state: 'outage', components: [{ name: 'Actions', status: 'outage' }], affected: ['Actions'], incidents: [{ name: 'Incident with Actions', impact: 'major' }] },
+  actionsSlow: { state: 'degraded', components: [{ name: 'Actions', status: 'degraded' }], affected: ['Actions'], incidents: [] },
+  webhooksDown: { state: 'degraded', components: [{ name: 'Actions', status: 'operational' }, { name: 'Webhooks', status: 'degraded' }], affected: ['Webhooks'], incidents: [] },
+  later: { state: 'maintenance', components: [], affected: [], incidents: [] },
+  recovering: { state: 'recovering', components: [{ name: 'Actions', status: 'operational' }], affected: [], incidents: [{ name: 'Incident with Actions', impact: 'critical' }] },
+  ok: { state: 'ok', components: [{ name: 'Actions', status: 'operational' }], affected: [], incidents: [] },
+  unknown: { state: 'unknown', components: [], affected: [], incidents: [] },
+};
+const ACTIONS_BANNER = 'GitHub Actions is having problems: reviews may wait. Strict Dad won\'t fail a PR for missing CI during the outage (up to 6 h).';
+const SLOW_BANNER = 'GitHub is having problems: reviews may be slow.';
+
+test('#85 /api/state: a GitHub banner only while GitHub is degraded or down', async (t) => {
+  const cases = [
+    [GH.actionsDown, ACTIONS_BANNER], [GH.actionsSlow, ACTIONS_BANNER],
+    [GH.webhooksDown, SLOW_BANNER], [GH.later, SLOW_BANNER],
+    [GH.recovering, null], [GH.ok, null], [GH.unknown, null],
+  ];
+  for (const [status, banner] of cases) {
+    const { port } = await serve(t, { githubStatus: async () => status });
+    const r = await request(port, '/api/state');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.github, { banner }, status.state);
+  }
+  // No reader, a reader that throws or answers nonsense: no banner, and the page still loads.
+  for (const githubStatus of [undefined, async () => { throw new Error('hub down'); }, async () => 'outage', async () => null]) {
+    const { port } = await serve(t, githubStatus ? { githubStatus } : {});
+    const r = await request(port, '/api/state');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.github, { banner: null });
+  }
+});
+
+test('#85 the banner names the configured ceiling, and says nothing about waiting when the wait is off', () => {
+  assert.match(githubBanner(GH.actionsDown, 12), /\(up to 12 h\)\.$/);
+  assert.equal(githubBanner(GH.actionsDown, 0), SLOW_BANNER);
+  assert.equal(githubBanner(GH.ok, 6), null);
+  assert.equal(githubBanner(null, 6), null);
+});
+
+test('#85 /api/state keeps its gates: a foreign Host gets 421 and GitHub\'s status isn\'t even read', async (t) => {
+  let reads = 0;
+  const { port } = await serve(t, { githubStatus: async () => { reads += 1; return GH.actionsDown; } });
+  assert.equal((await request(port, '/api/state', { headers: { Host: `evil.example:${port}` } })).status, 421);
+  assert.equal(reads, 0);
+});
+
+test('#85 the page shows the banner with textContent only, in a role=status line', async () => {
+  const html = await fsp.readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  const js = await fsp.readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(html, /<p id="gh-banner" class="gh-banner" role="status"><\/p>/);
+  assert.match(js, /\$\('#gh-banner'\)\.textContent = banner/);
+  assert.doesNotMatch(js, /\.innerHTML\s*=/);
 });
