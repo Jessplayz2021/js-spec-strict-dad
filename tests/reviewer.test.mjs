@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createGitHub } from '../lib/github.mjs';
-import { createReviewer, isAgentPr, inspectionProblems, fitBody, processModuleLines } from '../lib/reviewer.mjs';
+import { createReviewer, isAgentPr, inspectionProblems, fitBody, processModuleLines, OUTAGE_REASON } from '../lib/reviewer.mjs';
 import { normalizeConfig, MAX_CONCURRENCY } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
 import { Ledger, ledgerKey, contentKey, sameTuple } from '../lib/ledger.mjs';
@@ -139,7 +139,7 @@ const PASS = { verdict: 'PASS', summary: 'Tidy.', findings: [] };
 /** The fake checkout folder: an absolute path on every OS (a C:/ path is not absolute on Linux). */
 const FAKE_CHECKOUT = path.join(os.tmpdir(), 'strict-dad-fake-checkout');
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null, githubStatus = undefined } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const checkouts = [];
@@ -148,7 +148,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}),
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}), ...(githubStatus ? { githubStatus } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       checkout: async (opts) => { checkouts.push(opts); return checkout ? checkout(opts) : { dir: FAKE_CHECKOUT, removed: ['sub/CLAUDE.md'], cleanup: async () => { cleaned += 1; } }; },
       fileExists: (dir, rel) => rel === 'lib/a.mjs',
@@ -1289,4 +1289,138 @@ test('#83 Review next never gets past a cap and changes none; an audit line that
   await ctx2.reviewer.poll();
   assert.deepEqual(ctx2.reviewer.reviewNext(idOf(2)), { ok: false, reason: 'audit-failed' });
   assert.deepEqual(numbers(ctx2.reviewer.snapshot().queue), [1, 2]);
+});
+
+// ---------- GitHub Actions outage (js-spec-idm#85) ----------
+// A fake GitHub status reader (what lib/ghstatus.mjs hands the reviewer) and a fake clock. No hub.
+
+const ACTIONS_DOWN = Object.freeze({ state: 'outage', components: [{ name: 'Actions', status: 'outage' }, { name: 'Git Operations', status: 'operational' }], affected: ['Actions'], incidents: [{ name: 'Incident with Actions', impact: 'major' }], checkedAt: 1 });
+const OTHER_PART_DOWN = Object.freeze({ state: 'degraded', components: [{ name: 'Actions', status: 'operational' }, { name: 'Webhooks', status: 'degraded' }], affected: ['Webhooks'], incidents: [{ name: 'Incident with Webhooks', impact: 'minor' }], checkedAt: 1 });
+const T0 = Date.parse('2026-12-02T09:00:00Z');
+const STEP = 21 * 60_000;
+
+/**
+ * A PR whose commit never gets a Strict Dad run, polled every 21 minutes from T0. status(elapsedMs)
+ * is the GitHub status at that moment (undefined = no reader at all). -> when it was signed (the
+ * poll's index), the waiting reason after each poll, and the context.
+ */
+async function missingRunTimeline(t, status, { polls = 30, config = {} } = {}) {
+  let clock = T0;
+  const w = world({ runs: { [SHA('a')]: [] } });
+  const ctx = setup(t, { w, now: () => clock, config: { missingCiMinutes: 20, ...config }, githubStatus: status ? async () => status(clock - T0) : undefined });
+  const reasons = [];
+  let signedAt = null;
+  for (let i = 0; i < polls && signedAt === null; i += 1) {
+    clock = T0 + i * STEP;
+    await once(ctx);
+    if (ctx.ledger.has(K())) signedAt = i;
+    else reasons.push(ctx.reviewer.snapshot().waiting.find((x) => x.key === K())?.reason ?? null);
+  }
+  return { ctx, w, reasons, signedAt };
+}
+/** The one signed result is a CI fail, never a pass, and no status ever said success. */
+function assertSignedCiFail(r) {
+  const m = verifyMarker(lastReview(r.w), KEY, expectFor());
+  assert.equal(m.ok, true, m.reason);
+  assert.equal(m.verdict, 'fail');
+  assert.equal(m.ci, 'fail');
+  assert.equal(m.cireason, 'failed');
+  assert.match(lastReview(r.w), /no Strict Dad workflow run for this commit/);
+  assert.equal(r.w.written.reviews.length, 1);
+  assert.ok(!r.w.written.statuses.some((s) => s.body.state === 'success'), 'never a success status');
+  assert.equal(r.ctx.runs.length, 0, 'the AI review never ran');
+  assert.equal(r.ctx.state.reviewsToday, 0, 'nothing counted against the caps');
+}
+
+test('config: outageWaitHours is 6 by default, 0..24, anything else is 6', () => {
+  assert.equal(normalizeConfig({}).outageWaitHours, 6);
+  assert.equal(normalizeConfig({ outageWaitHours: 0 }).outageWaitHours, 0);
+  assert.equal(normalizeConfig({ outageWaitHours: 24 }).outageWaitHours, 24);
+  for (const bad of [25, 1000, -1, 1.5, '6', null, true]) assert.equal(normalizeConfig({ outageWaitHours: bad }).outageWaitHours, 6, String(bad));
+});
+
+test('outage: no run, no status reader -> signed fail after missingCiMinutes, exactly as before', async (t) => {
+  const r = await missingRunTimeline(t, undefined);
+  assert.equal(r.signedAt, 2, 'waits 20 min at the poll and 20 min in the review, then fails');
+  assertSignedCiFail(r);
+});
+
+test('outage: Actions down -> no signed fail at 20 min, "waiting: GitHub Actions outage" until the 6 h ceiling, then the fail', async (t) => {
+  const r = await missingRunTimeline(t, () => ACTIONS_DOWN);
+  assert.equal(r.reasons[0], 'no Strict Dad CI run yet');
+  for (let i = 1; i * STEP < 6 * 3_600_000; i += 1) assert.equal(r.reasons[i], OUTAGE_REASON, `poll ${i} (${i * 21} min)`);
+  assert.ok(r.signedAt * STEP >= 6 * 3_600_000, 'nothing signed before the ceiling');
+  assert.equal(r.signedAt, 19, 'the ceiling is a hard stop: signed by the next polls after 6 h');
+  assertSignedCiFail(r);
+});
+
+test('outage: the ceiling follows outageWaitHours; 0 switches the wait off', async (t) => {
+  const one = await missingRunTimeline(t, () => ACTIONS_DOWN, { config: { outageWaitHours: 1 } });
+  assert.equal(one.reasons[1], OUTAGE_REASON);
+  assert.equal(one.signedAt, 4);
+  assertSignedCiFail(one);
+  const off = await missingRunTimeline(t, () => ACTIONS_DOWN, { config: { outageWaitHours: 0 } });
+  assert.equal(off.signedAt, 2);
+  assertSignedCiFail(off);
+});
+
+test('outage: unknown, a failing reader or odd answers never extend the wait (signed fail at 20 min as before)', async (t) => {
+  for (const [name, status] of [
+    ['unknown', () => ({ state: 'unknown' })],
+    ['hub down (reader throws)', () => { throw new Error('ECONNREFUSED'); }],
+    ['odd shape', () => 'outage'],
+    ['null', () => null],
+    ['a state the hub may add later', () => ({ ...ACTIONS_DOWN, state: 'maintenance' })],
+    ['recovering', () => ({ ...ACTIONS_DOWN, state: 'recovering', components: [{ name: 'Actions', status: 'operational' }], affected: [] })],
+    ['ok', () => ({ state: 'ok', components: [{ name: 'Actions', status: 'operational' }], affected: [], incidents: [] })],
+  ]) {
+    const r = await missingRunTimeline(t, status);
+    assert.equal(r.signedAt, 2, name);
+    assert.ok(!r.reasons.includes(OUTAGE_REASON), name);
+    assertSignedCiFail(r);
+  }
+});
+
+test('outage: Actions operational (another part of GitHub down) -> fails at 20 min as before', async (t) => {
+  const r = await missingRunTimeline(t, () => OTHER_PART_DOWN);
+  assert.equal(r.signedAt, 2);
+  assertSignedCiFail(r);
+});
+
+test('outage: the wait never yields a pass; when Actions comes back without a run, it fails as usual', async (t) => {
+  const r = await missingRunTimeline(t, (elapsed) => (elapsed < 60 * 60_000 ? ACTIONS_DOWN : OTHER_PART_DOWN));
+  assert.equal(r.reasons[1], OUTAGE_REASON);
+  assert.equal(r.signedAt, 4, 'back to the normal rule as soon as Actions is up');
+  assertSignedCiFail(r);
+});
+
+test('outage: the review itself (Retry) waits too, says why on its pending status, and fails at the ceiling', async (t) => {
+  let clock = T0;
+  const w = world({ runs: { [SHA('a')]: [] } });
+  const ctx = setup(t, { w, now: () => clock, config: { missingCiMinutes: 20 }, githubStatus: async () => ACTIONS_DOWN });
+  const again = async () => { ctx.reviewer.retry({ name: 'js-spec-hub', number: 5, head: SHA('a'), base: 'main' }); await settle(ctx.reviewer); };
+  await again();
+  assert.match(w.written.statuses.at(-1).body.description, /no Strict Dad workflow run/, 'the first 20 minutes: the normal wait');
+  for (const minutes of [21, 120, 359]) {
+    clock = T0 + minutes * 60_000;
+    await again();
+    assert.equal(w.written.statuses.at(-1).body.state, 'pending');
+    assert.equal(w.written.statuses.at(-1).body.description, `Not reviewed yet: ${OUTAGE_REASON}`, `${minutes} min`);
+    assert.equal(ctx.state.recent[0].state, 'waiting');
+    assert.equal(w.written.reviews.length, 0);
+    assert.equal(ctx.ledger.has(K()), false);
+  }
+  clock = T0 + 6 * 3_600_000;
+  await again();
+  assertSignedCiFail({ ctx, w });
+});
+
+test('outage: a real CI failure is still a signed fail during an outage (the wait is only for a missing run)', async (t) => {
+  const w = world({ runs: { [SHA('a')]: [run(SHA('a'), { conclusion: 'failure' })] } });
+  const ctx = setup(t, { w, githubStatus: async () => ACTIONS_DOWN });
+  await once(ctx);
+  const m = verifyMarker(lastReview(w), KEY, expectFor());
+  assert.equal(m.cireason, 'failed');
+  assert.equal(m.verdict, 'fail');
+  assert.match(lastReview(w), /concluded "failure"/);
 });
