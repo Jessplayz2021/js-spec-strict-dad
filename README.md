@@ -258,10 +258,11 @@ Notes for those steps:
 - Strict Dad never signs a pass for this repo's day-one PR: `self-test.yml` still calls `./.github/workflows/strict-dad.yml`, so its attested pipeline SHA is the PR's own merge commit, which is never trusted. That PR waits (pending, nothing signed); it is hand-merged in (a).
 - (c) is tested (`tests/reviewer.test.mjs`, "final 1(c)"): with M1 trusted, the `@main` run attests `job_workflow_sha` = M1 and the PR is signed `verdict=pass ci=fail cireason=self-change wf=M1`.
 - For (d), `node tools/install-caller.mjs <repo> --write <checkout>` writes the caller. Keep the job id `strict-dad`. The caller grants `contents: read`, `statuses: write` and `id-token: write` (the last one only reaches the `Attest` job) and passes no inputs. Those PRs are `cireason=self-change` by design.
-- Start `START-STRICT-DAD.bat`. Needs Node 22+, `gh auth login` with a token that has the **`repo` and `workflow` scopes** (`gh auth refresh -s repo,workflow`), and the Claude Code extension signed in.
+- Start `START-STRICT-DAD.bat`. Needs Node 22+, `gh auth login` **as Jessplayz2021** with a token that has the **`repo` and `workflow` scopes** (`gh auth refresh -s repo,workflow`), and the Claude Code extension signed in. Strict Dad reads that account's token only (`gh auth token --user Jessplayz2021`; another account is `ghUser` in `config.json`), never whichever account is active in `gh`, so an agent's bot account signed in to `gh` can't post Strict Dad's statuses (IDM checks who posted `strict-dad/ai-review`). If `gh` isn't signed in as that account, or GitHub says the token is someone else's, Strict Dad doesn't connect and reviews nothing: it never falls back to another account.
 
 | Setting | Default | |
 | --- | --- | --- |
+| `ghUser` | `Jessplayz2021` | the GitHub account Strict Dad signs in and posts as; its token is read with `gh auth token --user`, and a `/user` login that doesn't match is refused. One that isn't a GitHub login falls back to the default, with a warning at startup |
 | `repos`, `skipRepos` | all `js-spec-*` + `JSspec-portfolio`; skip `js-spec-ideas` | which repos |
 | `pollSeconds` | 120 | how often to look |
 | `dailyCap`, `perRepoDailyCap` | 20, 8 | AI runs per day |
