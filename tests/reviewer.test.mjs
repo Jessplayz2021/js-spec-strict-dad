@@ -54,19 +54,19 @@ function world({ repos = { 'js-spec-hub': [pr()] }, prView = null, runs = {}, jo
   const treeOf = (h) => trees[h] ?? treeShaFor(h);
   const find = (repo, n) => (repos[repo] ?? []).find((p) => p.number === n);
   // PRs whose head is H: the ones in `repos`, plus `sharers[H]` (other PR numbers, e.g. a closed rigged one).
-  const withHead = (repo, h) => [...(repos[repo] ?? []).filter((p) => p.head.sha === h).map((p) => ({ number: p.number, head: { sha: h } })), ...(sharers[h] ?? []).map((n) => ({ number: n, head: { sha: h } }))];
+  // /commits/H/pulls lists only the open ones in `repos` (GitHub doesn't promise closed PRs there);
+  // the repo's full PR list (any state) has the sharers too, as closed PRs.
+  const withHead = (repo, h) => (repos[repo] ?? []).filter((p) => p.head.sha === h).map((p) => ({ number: p.number, head: { sha: h } }));
+  const allPulls = (repo) => [...Object.entries(sharers).flatMap(([h, ns]) => ns.map((n) => ({ number: n, state: 'closed', head: { sha: h } }))), ...(repos[repo] ?? [])];
   const routes = [
     ['GET', /^\/user\/repos/, () => ({ json: Object.keys(repos).map((name) => ({ name, owner: { login: ME }, archived: false })) })],
     ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/commits\/main$/, () => ({ json: { sha: WF } })],
     ['GET', /^\/repos\/Jessplayz2021\/js-spec-strict-dad\/compare\/[0-9a-f]{40}\.\.\.main$/, () => ({ json: { status: olderMain ? 'ahead' : 'diverged' } })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/commits\/([0-9a-f]{40})\/pulls/, (c, m) => ({ json: withHead(m[1], m[2]) })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/issues\/(\d+)\/timeline/, () => (timeline instanceof Error ? { status: 502 } : { json: timeline })],
-    ['GET', /^\/search\/issues\?q=([^&]+)/, (c, m) => {
-      const q = decodeURIComponent(m[1]);
-      const [, repo, h] = /repo:Jessplayz2021\/(\S+) is:pr ([0-9a-f]{40})/.exec(q);
-      const items = withHead(repo, h).map((p) => ({ number: p.number }));
-      return { json: { total_count: items.length, incomplete_results: false, items } };
-    }],
+    // No /search/ route: the reviewer never uses GitHub's search API here (js-spec-idm#80), and a
+    // search would get a 404, which keeps every review pending.
+    ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\?state=all&sort=created&direction=desc&per_page=100$/, (c, m) => ({ json: allPulls(m[1]) })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\?state=open/, (c, m) => ({ json: repos[m[1]] ?? [] })],
     ['GET', /^\/repos\/Jessplayz2021\/([^/]+)\/pulls\/(\d+)$/, (c, m) => {
       const k = `${m[1]}#${m[2]}`;
@@ -342,6 +342,7 @@ test('P1b: another PR shares the head (rigged base, newest fake-green run) -> si
     assert.equal(ctx.runs.length, 0, 'no AI run for a commit whose CI can\'t be trusted');
     assert.equal(ctx.ledger.final(K()).result, 'fail');
     assert.match(lastReview(ctx.w), re);
+    assert.equal(ctx.w.calls.filter((c) => c.path.startsWith('/search/')).length, 0, 'no search API call (js-spec-idm#80)');
   }
 });
 
