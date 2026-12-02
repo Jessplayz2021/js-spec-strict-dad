@@ -1,0 +1,24 @@
+# JS SPEC // STRICT DAD - every pull request here gets tests, security checks and an AI review.
+# The pipeline itself lives in Jessplayz2021/js-spec-strict-dad; this file only calls it.
+# A pull request that changes this file (or anything in .github/, or the npm test script) fails
+# strict-dad/security on purpose: it changes its own checks, so only Jess can let it through, in IDM.
+
+name: Strict Dad
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+# The most the pipeline may use. Each of its jobs asks for less: only the jobs that never run
+# code from the pull request can set statuses.
+permissions:
+  contents: read
+  statuses: write
+  id-token: write
+
+# No concurrency/cancel-in-progress on purpose: Strict Dad requires EVERY run for a commit to
+# pass, so a cancelled run would block the review until someone re-runs it.
+
+jobs:
+  strict-dad:
+    uses: Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@main

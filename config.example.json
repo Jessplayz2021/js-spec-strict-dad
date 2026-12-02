@@ -1,0 +1,18 @@
+{
+  "repos": [],
+  "skipRepos": ["js-spec-ideas"],
+  "pollSeconds": 120,
+  "dailyCap": 20,
+  "perRepoDailyCap": 8,
+  "maxDiffKB": 300,
+  "timeoutMinutes": 15,
+  "missingCiMinutes": 20,
+  "trustedPipelineFile": "",
+  "reviewDrafts": false,
+  "claudePath": "",
+  "model": "",
+  "effort": "",
+  "agentLogins": [],
+  "agentLabels": ["agent: loki", "agent: claude"],
+  "agentBranchPrefixes": ["loki/", "claude/", "agent/", "bot/", "codex/"]
+}

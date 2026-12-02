@@ -1,0 +1,23 @@
+# Strict Dad checks its own pull requests with the pipeline in the same commit (./), so a PR
+# here is judged by the version of the checks it brings. That is safe because the checks live
+# in .github/ (embedded in strict-dad.yml): any change to them is a ".github/ change", which
+# always fails strict-dad/security until Jess overrides it in IDM.
+# Other repos call the pipeline at @main instead (templates/caller.yml).
+
+name: Strict Dad (self-test)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+  statuses: write
+  id-token: write
+
+# No concurrency/cancel-in-progress on purpose: Strict Dad requires EVERY run for a commit to
+# pass, so a cancelled run would block the review until someone re-runs it.
+
+jobs:
+  strict-dad:
+    uses: ./.github/workflows/strict-dad.yml

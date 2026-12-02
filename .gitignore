@@ -1,0 +1,9 @@
+# Your settings and the review history stay on this PC.
+data/
+config.json
+*.local.*
+*.local
+node_modules/
+*.log
+*.tmp
+.DS_Store

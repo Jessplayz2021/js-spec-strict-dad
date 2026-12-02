@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JS SPEC // STRICT DAD</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <div>
+        <p class="kicker">JS SPEC // STRICT DAD</p>
+        <h1>The reviewer nobody gets past<span>.</span></h1>
+        <p id="sub" class="muted">Loading…</p>
+      </div>
+      <div class="actions">
+        <button id="poll" type="button">Check GitHub now</button>
+        <button id="pause" type="button">Pause</button>
+      </div>
+    </header>
+
+    <section class="cards" aria-label="Today">
+      <div class="card"><p class="label">Reviewed today</p><p id="today" class="big mono">-</p></div>
+      <div class="card"><p class="label">Queued</p><p id="queued" class="big mono">-</p></div>
+      <div class="card"><p class="label">GitHub</p><p id="github" class="small">-</p></div>
+      <div class="card"><p class="label">Claude Code CLI</p><p id="claude" class="small">-</p></div>
+    </section>
+
+    <section class="panel" aria-labelledby="now-h">
+      <h2 id="now-h">Reviewing now</h2>
+      <p id="running" class="muted">Nothing.</p>
+    </section>
+
+    <section class="panel" aria-labelledby="queue-h">
+      <h2 id="queue-h">Queue</h2>
+      <ul id="queue" class="list"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="recent-h">
+      <h2 id="recent-h">Last verdicts</h2>
+      <table class="table">
+        <thead><tr><th scope="col">PR</th><th scope="col">Commit</th><th scope="col">Result</th><th scope="col">Findings</th><th scope="col">When</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+        <tbody id="recent"></tbody>
+      </table>
+    </section>
+
+    <p id="poll-line" class="faint small"></p>
+  </main>
+</body>
+</html>
