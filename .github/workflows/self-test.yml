@@ -1,8 +1,7 @@
-# Strict Dad checks its own pull requests with the pipeline in the same commit (./), so a PR
-# here is judged by the version of the checks it brings. That is safe because the checks live
-# in .github/ (embedded in strict-dad.yml): any change to them is a ".github/ change", which
-# always fails strict-dad/security until Jess overrides it in IDM.
-# Other repos call the pipeline at @main instead (templates/caller.yml).
+# Strict Dad checks its own pull requests with the pipeline at @main, the same as every other
+# repo (templates/caller.yml). So a PR here is judged by the trusted version of the checks on
+# main, never by the version it brings. A change to the pipeline is trusted only after it merges,
+# when Jess answers IDM's "Trust this pipeline commit?" prompt. (Day-one step (c) of the README.)
 
 name: Strict Dad (self-test)
 
@@ -20,4 +19,4 @@ permissions:
 
 jobs:
   strict-dad:
-    uses: ./.github/workflows/strict-dad.yml
+    uses: Jessplayz2021/js-spec-strict-dad/.github/workflows/strict-dad.yml@main
