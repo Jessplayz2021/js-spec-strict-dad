@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readGhToken, makeLogger } from './lib/token.mjs';
+import { readGhToken, makeLogger, DEFAULT_GH_USER } from './lib/token.mjs';
 import { createGitHub } from './lib/github.mjs';
 import { loadConfig, normalizeConfig } from './lib/config.mjs';
 import { StateStore } from './lib/state.mjs';
@@ -110,7 +110,10 @@ export function healthCorsAllowed(origin, remote = REMOTE_OFF) {
 
 // ---------- GitHub sign-in (token from the GitHub CLI, memory only) ----------
 
-export function createAuth({ readToken = () => readGhToken(), fetchImpl = globalThis.fetch, makeClient = (token) => createGitHub({ token, fetchImpl }) } = {}) {
+// ghUser: the one account Strict Dad acts as and posts its statuses as (config "ghUser"; IDM checks
+// who posted strict-dad/ai-review). The token is read for that account only (`gh auth token
+// --user`), and a token GitHub says belongs to anyone else is refused, token and all.
+export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => readGhToken({ user }), fetchImpl = globalThis.fetch, makeClient = (token) => createGitHub({ token, fetchImpl }) } = {}) {
   let gh = null;
   let login = null;
   let token = null;
@@ -119,14 +122,20 @@ export function createAuth({ readToken = () => readGhToken(), fetchImpl = global
   const secrets = [];
   async function connect() {
     state = 'checking';
-    const r = await readToken();
+    const r = await readToken(ghUser);
     if (r.error) { gh = null; login = null; token = null; state = 'missing'; message = r.message; return status(); }
     token = r.token;
     // The token, and the git header made from it, are redacted from every log line.
     secrets.splice(0, secrets.length, r.token, basicHeader(r.token).split(' ').pop());
     gh = makeClient(r.token);
     try {
-      login = (await gh.get('/user')).data.login;
+      const who = (await gh.get('/user')).data?.login;
+      if (typeof who !== 'string' || who.toLowerCase() !== String(ghUser).toLowerCase()) {
+        gh = null; login = null; token = null; state = 'missing';
+        message = `GitHub says the GitHub CLI's token isn't ${ghUser}'s, so Strict Dad won't use it. Run "gh auth login" as ${ghUser}, then press "Check again".`;
+        return status();
+      }
+      login = who;
       state = 'ok';
       message = '';
     } catch (err) {
@@ -290,7 +299,8 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     ledger = new Ledger(path.join(ROOT, 'data', 'ledger.json'));
     // GitHub's OIDC signing keys, for the pipeline attestations (fetched on first use, cached by kid).
     const jwks = createJwksCache();
-    auth = createAuth();
+    // Only config.ghUser's token (gh auth token --user): Strict Dad posts its statuses as that account.
+    auth = createAuth({ ghUser: config.ghUser });
     await auth.connect();
     reviewer = createReviewer({
       config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), ledger, log,
