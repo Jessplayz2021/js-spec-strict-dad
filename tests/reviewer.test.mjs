@@ -941,3 +941,50 @@ test('option (c): a child_process import is a warning the AI review is told abou
   await once(ctx2);
   assert.doesNotMatch(ctx2.runs[0].prompt, /process-spawning module/);
 });
+
+// ---------- the self-change blocker (js-spec-os#4) ----------
+
+const CALLER = '.github/workflows/strict-dad.yml';
+const CALLER_FILE = { filename: CALLER, status: 'added', additions: 20, deletions: 0, changes: 20, patch: '+name: Strict Dad\n+on:\n+  pull_request:' };
+const OS4 = {
+  verdict: 'FAIL',
+  summary: 'This PR adds only the Strict Dad caller workflow. It fails because it adds a file under .github/.',
+  findings: [
+    { severity: 'high', file: CALLER, line: 1, title: 'Changes its own checks: adds a CI workflow under .github/', detail: 'Any change under .github/ changes the repo\'s own checks. It needs Jess\'s explicit override in IDM. The content looks right: pull_request trigger, contents: read / statuses: write / id-token: write, no secrets: inherit, no inputs.' },
+    { severity: 'info', file: CALLER, line: 24, title: 'Reusable workflow pinned to @main, not a commit SHA', detail: 'Looks intended.' },
+  ],
+};
+
+test('self-change blocker: a caller-only PR whose model reports the self-change as high (old behaviour) is signed verdict=pass cireason=self-change', async (t) => {
+  const ctx = setup(t, { w: world({ files: { [SHA('a')]: [CALLER_FILE] } }), run: verdictRun(OS4) });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  const m = verifyMarker(lastReview(ctx.w), KEY, expectFor());
+  assert.equal(m.ok, true, m.reason);
+  assert.equal(m.verdict, 'pass');
+  assert.equal(m.ci, 'fail');
+  assert.equal(m.cireason, 'self-change');
+  assert.equal(m.wf, WF);
+  assert.deepEqual({ verdict: ctx.ledger.final(K()).verdict, cireason: ctx.ledger.final(K()).cireason }, { verdict: 'pass', cireason: 'self-change' }, 'the ledger tuple /api/verify compares is the same');
+  assert.match(lastReview(ctx.w), /Jess's sign-off in IDM is required/);
+  assert.equal(ctx.w.written.statuses.at(-1).body.description, 'AI passed; changes its own checks: Jess decides in IDM');
+  // The prompt no longer tells the model to make it high.
+  assert.match(ctx.runs[0].prompt, /severity info titled "Changes its own checks; Jess's sign-off in IDM is required"/);
+});
+
+test('self-change blocker: a real high finding next to the self-change (pull_request_target) is still a fail; so is a disguised one or a deleted test', async (t) => {
+  const ptarget = { severity: 'high', file: CALLER, line: 3, title: 'Uses pull_request_target with the PR head checked out', detail: 'PR code would run with a write token and secrets.' };
+  const cases = [
+    [[CALLER_FILE], { ...OS4, findings: [...OS4.findings, ptarget] }, 'a genuine security finding'],
+    [[CALLER_FILE], { ...OS4, findings: [{ ...OS4.findings[0], title: 'Changes its own checks: switches the trigger to pull_request_target' }] }, 'a real problem in the self-change title'],
+    [[{ filename: 'tests/a.test.mjs', status: 'removed', additions: 0, deletions: 5, changes: 5, patch: '-test()' }], { verdict: 'FAIL', findings: [{ severity: 'high', file: 'tests/a.test.mjs', line: 1, title: 'Changes its own checks: deletes a test', detail: 'x' }] }, 'a deleted test is never just a self-change note'],
+  ];
+  for (const [files, answer, label] of cases) {
+    const ctx = setup(t, { w: world({ files: { [SHA('a')]: files } }), run: verdictRun(answer) });
+    await once(ctx);
+    const m = verifyMarker(lastReview(ctx.w), KEY, expectFor());
+    assert.equal(m.ok, true, `${label}: ${m.reason}`);
+    assert.equal(m.verdict, 'fail', label);
+    assert.equal(m.cireason, 'self-change', label);
+  }
+});
