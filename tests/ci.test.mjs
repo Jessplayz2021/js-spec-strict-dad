@@ -6,11 +6,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, hostedRunner, REQUIRED_JOBS } from '../lib/ci.mjs';
-import { createGitHub } from '../lib/github.mjs';
+import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, hostedRunner, REQUIRED_JOBS, ALL_PRS_PAGES } from '../lib/ci.mjs';
+import { createGitHub, createSearchGate } from '../lib/github.mjs';
 import { createJwksCache } from '../checks/attest.mjs';
 import { demoJwks, signAttestation, zipOne, attestationClaims, hostedJob, DEMO_PIPELINE_YAML } from '../lib/demo.mjs';
-import { FAKE_TOKEN } from './helpers.mjs';
+import { FAKE_TOKEN, fakeFetch } from './helpers.mjs';
 
 const ME = 'Jessplayz2021';
 const REPO = `${ME}/js-spec-hub`;
@@ -35,13 +35,17 @@ const att = (r, over = {}) => signAttestation({ ...attestationClaims({ repo: REP
 /**
  * A fake client. artifacts: run id -> jwt | null (no artifact) | Error (thrown).
  * mergeParents: the merge commit's parents; ancestor: the compare status of parent 0 vs the base head.
- * Any value that is an Error is thrown when read.
+ * allPulls: the repo's full PR list (any state); search: only read when that list is too long.
+ * Any value that is an Error is thrown when read. `paths` records every read.
  */
-function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = [BS, H], ancestor = 'identical', commitPulls = [{ number: PRN, head: { sha: H } }], search = { total_count: 1, incomplete_results: false, items: [{ number: PRN }] }, pulls = {}, timeline = [], pipelines = {} } = {}) {
+function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = [BS, H], ancestor = 'identical', commitPulls = [{ number: PRN, head: { sha: H } }], allPulls = [{ number: PRN, state: 'open', head: { sha: H } }], search = { total_count: 1, incomplete_results: false, items: [{ number: PRN }] }, pulls = {}, timeline = [], pipelines = {} } = {}) {
   const val = (v) => { if (v instanceof Error) throw v; return v; };
   const arts = artifacts ?? (Array.isArray(runs) ? Object.fromEntries(runs.map((r) => [r.id, att(r)])) : {});
+  const paths = [];
   return {
+    paths,
     async get(p) {
+      paths.push(p);
       if (p.startsWith('/search/issues')) return { data: val(search) };
       let m = /\/pulls\/(\d+)$/.exec(p);
       if (m) return { data: pulls[m[1]] ?? { number: Number(m[1]), head: { sha: 'f'.repeat(40) } } };
@@ -52,7 +56,9 @@ function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = 
       throw new Error(`unexpected ${p}`);
     },
     async getAll(p) {
+      paths.push(p);
       if (p.includes('/actions/runs?')) return val(runs);
+      if (/\/pulls\?state=all&/.test(p)) return val(allPulls);
       let m = /\/actions\/runs\/(\d+)\/jobs/.exec(p);
       if (m) return val(jobsBy[m[1]] ?? jobs());
       m = /\/actions\/runs\/(\d+)\/artifacts/.exec(p);
@@ -68,6 +74,8 @@ function client({ runs = [run()], jobsBy = {}, artifacts = null, mergeParents = 
     },
   };
 }
+/** What the real client throws when a list runs past maxPages (a repo with more PRs than the full list reads). */
+const tooManyPages = () => Object.assign(new Error('More than 10 pages: refusing a partial list.'), { status: 507 });
 const check = (c, over = {}) => verifyCi(c, { name: 'js-spec-hub', head: H, pr: PR, trusted, jwks: demoJwks, now: NOW, ...over });
 
 test('ci: one run with a valid attestation, merge commit bound, belts green -> pass with the attested wf', async () => {
@@ -187,9 +195,15 @@ test('belts: head repository, referenced workflow SHA = attested SHA, exact path
   assert.match((await check(client({ jobsBy: { 7: [...jobs(), { name: 'strict-dad / Tests', status: 'completed', conclusion: 'failure' }] } }))).reason, /Tests" is failure/);
 });
 
-test('other binding: shared head (listed or only found by search), a run before T, a wrong run id', async () => {
+test('other binding: shared head (listed, only in the full PR list, or only found by the fallback search), a run before T, a wrong run id', async () => {
   assert.match((await check(client({ commitPulls: [{ number: PRN, head: { sha: H } }, { number: 6, head: { sha: H } }] }))).reason, /another PR shares this commit \(#6\)/);
-  assert.match((await check(client({ search: { total_count: 2, incomplete_results: false, items: [{ number: PRN }, { number: 6 }] }, pulls: { 6: { number: 6, head: { sha: H } } } }))).reason, /another PR shares this commit \(#6\)/);
+  // A closed PR (or one from a fork) that /commits/H/pulls doesn't list: the full PR list has it.
+  const closed6 = { number: 6, state: 'closed', head: { sha: H, repo: { full_name: 'someone/js-spec-hub' } } };
+  const shared = await check(client({ allPulls: [{ number: PRN, state: 'open', head: { sha: H } }, closed6] }));
+  assert.equal(shared.temporary, false);
+  assert.match(shared.reason, /another PR shares this commit \(#6\)/);
+  // A repo too big for the full list: the search (as before) still finds it.
+  assert.match((await check(client({ allPulls: tooManyPages(), search: { total_count: 2, incomplete_results: false, items: [{ number: PRN }, { number: 6 }] }, pulls: { 6: { number: 6, head: { sha: H } } } }))).reason, /another PR shares this commit \(#6\)/);
   const r = await check(client({ timeline: [{ event: 'base_ref_changed', created_at: '2026-12-01T11:00:00Z' }] }));
   assert.equal(r.pass, false);
   assert.equal(r.missing, true);
@@ -208,7 +222,9 @@ test('temporary: untrusted pipeline SHA, no trust list, JWKS down, artifact down
     [client({ artifacts: { 7: new Error('GitHub answered 502') } }), {}, /couldn't download the attestation/],
     [client({ runs: new Error('GitHub answered 403 (rate limit)') }), {}, /couldn't read the workflow runs/],
     [client({ timeline: new Error('More than 30 pages: refusing a partial list.') }), {}, /couldn't read the PR's timeline/],
-    [client({ search: { total_count: 1, incomplete_results: true, items: [{ number: PRN }] } }), {}, /couldn't check which PRs share/],
+    [client({ allPulls: tooManyPages(), search: { total_count: 1, incomplete_results: true, items: [{ number: PRN }] } }), {}, /couldn't check which PRs share/],
+    [client({ allPulls: Object.assign(new Error('GitHub answered 502'), { status: 502 }) }), {}, /couldn't check which PRs share/],
+    [client({ commitPulls: Object.assign(new Error('GitHub answered 403'), { status: 403 }) }), {}, /couldn't check which PRs share/],
     [client({ runs: [run({ status: 'in_progress', conclusion: null })] }), {}, /still going/],
     [client({ runs: [run({ conclusion: 'cancelled' })], artifacts: { 7: null } }), {}, /cancelled/],
   ];
@@ -348,4 +364,158 @@ test('final 4: a job_workflow_ref with the pipeline path in another repo (a rena
   // The caller's own strict-dad.yml (a rigged caller's plain job) is a genuine refusal.
   r = await check(client({ artifacts: { 7: att(run(), { job_workflow_ref: `${REPO}/.github/workflows/strict-dad.yml@refs/pull/5/merge` }) } }));
   assert.equal(r.temporary, false);
+});
+
+// ---------- which PRs share the commit, without the search API (js-spec-idm#80) ----------
+
+const PULLS_ALL = /^\/repos\/Jessplayz2021\/js-spec-hub\/pulls\?state=all&sort=created&direction=desc&per_page=100(?:&page=(\d+))?$/;
+const COMMIT_PULLS = /^\/repos\/Jessplayz2021\/js-spec-hub\/commits\/([0-9a-f]{40})\/pulls\?per_page=100(?:&page=(\d+))?$/;
+const pr = (number, sha, over = {}) => ({ number, state: 'open', head: { sha, repo: { full_name: REPO } }, ...over });
+const paged = (pages, page, base) => {
+  const i = Number(page ?? 1) - 1;
+  const headers = { 'content-type': 'application/json' };
+  if (i + 1 < pages.length) headers.link = `<https://api.github.com${base}&page=${i + 2}>; rel="next", <https://api.github.com${base}&page=${pages.length}>; rel="last"`;
+  return { json: pages[i], headers };
+};
+/** The real client over a fake api.github.com: commitPages / allPages are lists of pages. */
+function restWorld({ commitPages = [[pr(PRN, H)]], allPages = [[pr(PRN, H)]], allStatus = 200, searchRoute = null, gate = createSearchGate() } = {}) {
+  const routes = [
+    ['GET', COMMIT_PULLS, (c, m) => paged(commitPages, m[2], `/repos/${ME}/js-spec-hub/commits/${m[1]}/pulls?per_page=100`)],
+    ['GET', PULLS_ALL, (c, m) => (allStatus !== 200 ? { status: allStatus } : paged(allPages, m[1], `/repos/${ME}/js-spec-hub/pulls?state=all&sort=created&direction=desc&per_page=100`))],
+    ...(searchRoute ? [['GET', /^\/search\/issues\?/, searchRoute]] : []),
+    ['GET', /^\/repos\/Jessplayz2021\/js-spec-hub\/pulls\/(\d+)$/, (c, m) => ({ json: pr(Number(m[1]), H) })],
+  ];
+  const { fetchImpl, calls } = fakeFetch(routes);
+  return { gh: createGitHub({ token: FAKE_TOKEN, fetchImpl, searchGate: gate }), calls };
+}
+const searched = (calls) => calls.filter((c) => c.path.startsWith('/search/')).length;
+const manyPages = () => Array.from({ length: ALL_PRS_PAGES + 1 }, (_, i) => [pr(1000 + i, 'd'.repeat(40))]);
+/** The fake client from above, with the PR lists, single PRs and the search going to `gh` (a real client). */
+const viaRest = (gh) => {
+  const base = client();
+  return {
+    ...base,
+    get: (p) => (p.startsWith('/search/') || /\/pulls\/\d+$/.test(p) ? gh.get(p) : base.get(p)),
+    getAll: (p, opts) => (/\/pulls\?/.test(p) ? gh.getAll(p, opts) : base.getAll(p, opts)),
+  };
+};
+
+test('#80: commit -> PRs over REST with pagination, several PRs sharing it, and no search call', async () => {
+  // /commits/H/pulls over two pages; the full list over three, with a closed PR and a fork PR on H
+  // that /commits/H/pulls doesn't list, and a PR that only contains H (its head moved on).
+  const { gh, calls } = restWorld({
+    commitPages: [[pr(PRN, H), pr(9, 'd'.repeat(40))], [pr(6, H)]],
+    allPages: [[pr(12, 'd'.repeat(40)), pr(11, H, { state: 'closed' })], [pr(8, H, { head: { sha: H, repo: { full_name: 'someone/js-spec-hub' } } }), pr(PRN, H)], [pr(6, H), pr(2, 'f'.repeat(40))]],
+  });
+  assert.deepEqual(await otherPrsWithHead(gh, 'js-spec-hub', H, PRN), [6, 8, 11]);
+  assert.equal(calls.filter((c) => PULLS_ALL.test(c.path + c.search)).length, 3, 'every page of the full list is read');
+  assert.equal(calls.filter((c) => COMMIT_PULLS.test(c.path + c.search)).length, 2, 'every page of /commits/H/pulls is read');
+  assert.equal(searched(calls), 0, 'the search API is never called');
+  // Through verifyCi: a signed refusal, as before.
+  const r = await check(viaRest(gh));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, false);
+  assert.match(r.reason, /another PR shares this commit \(#6, #8, #11\)/);
+});
+
+test('#80: zero other PRs (only this one, or none at all) -> [] and the CI check goes on', async () => {
+  let w = restWorld();
+  assert.deepEqual(await otherPrsWithHead(w.gh, 'js-spec-hub', H, PRN), []);
+  const r = await check(viaRest(w.gh));
+  assert.equal(r.pass, true, r.reason);
+  w = restWorld({ commitPages: [[]], allPages: [[]] });
+  assert.deepEqual(await otherPrsWithHead(w.gh, 'js-spec-hub', H, PRN), []);
+  assert.equal(searched(w.calls), 0);
+});
+
+test("#80: a PR list GitHub won't give (error, rate limit, partial) is temporary: not signed, no search", async () => {
+  for (const allStatus of [403, 429, 500, 502]) {
+    const { gh, calls } = restWorld({ allStatus });
+    await assert.rejects(otherPrsWithHead(gh, 'js-spec-hub', H, PRN), new RegExp(`answered ${allStatus}`));
+    const r = await check(viaRest(gh));
+    assert.equal(r.pass, false);
+    assert.equal(r.temporary, true, 'never a verdict');
+    assert.match(r.reason, /couldn't check which PRs share this commit/);
+    assert.equal(searched(calls), 0, 'an error is not "too many PRs": it never falls back to the search');
+  }
+  // A /commits/H/pulls longer than its 3 pages is a partial list: refused, not trimmed.
+  const { gh } = restWorld({ commitPages: [[pr(PRN, H)], [pr(20, H)], [pr(21, H)], [pr(22, H)]] });
+  await assert.rejects(otherPrsWithHead(gh, 'js-spec-hub', H, PRN), /More than 3 pages/);
+  assert.equal((await check(viaRest(gh))).temporary, true);
+});
+
+test('#80: a repo past the full list falls back to the search, checked exactly as before', async () => {
+  let found = { total_count: 2, incomplete_results: false, items: [{ number: PRN }, { number: 6 }] };
+  const { gh, calls } = restWorld({ allPages: manyPages(), searchRoute: () => ({ json: found }) });
+  assert.deepEqual(await otherPrsWithHead(gh, 'js-spec-hub', H, PRN), [6]);
+  assert.equal(searched(calls), 1);
+  found = { total_count: 1, incomplete_results: false, items: [{ number: PRN }] };
+  assert.deepEqual(await otherPrsWithHead(gh, 'js-spec-hub', H, PRN), []);
+  found = { total_count: 3, incomplete_results: false, items: [{ number: PRN }] };
+  await assert.rejects(otherPrsWithHead(gh, 'js-spec-hub', H, PRN), /came back incomplete/);
+});
+
+test('#80: search back-off: a limited search stops asking until GitHub says, then asks again', async () => {
+  let t = Date.parse('2026-12-02T10:00:00Z');
+  const gate = createSearchGate({ now: () => t });
+  const json = { 'content-type': 'application/json' };
+  let answer = { status: 403, headers: { ...json, 'retry-after': '90' }, json: { message: 'You have exceeded a secondary rate limit.' } };
+  const { gh, calls } = restWorld({ allPages: manyPages(), gate, searchRoute: () => answer });
+  const lookup = () => otherPrsWithHead(gh, 'js-spec-hub', H, PRN);
+
+  // A secondary-limit 403 with retry-after: rate limited, and no search request for 90 s.
+  await assert.rejects(lookup(), /search is rate limited \(403\): not asking again before 10:01:30 UTC/);
+  assert.equal(searched(calls), 1);
+  t += 60_000;
+  await assert.rejects(lookup(), /search is rate limited: not asking again before 10:01:30/);
+  assert.equal(searched(calls), 1, 'no request while backing off');
+  t += 31_000;
+  // x-ratelimit-remaining 0: wait until x-ratelimit-reset.
+  answer = { status: 403, headers: { ...json, 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Date.parse('2026-12-02T10:05:00Z') / 1000) }, json: {} };
+  await assert.rejects(lookup(), /not asking again before 10:05:00/);
+  assert.equal(searched(calls), 2);
+  t = Date.parse('2026-12-02T10:05:00Z');
+  // No hint at all (a 429 here): one minute, doubling with every limited answer in a row. This is
+  // the third in a row, so 4 minutes, then 8.
+  answer = { status: 429, headers: json, json: {} };
+  await assert.rejects(lookup(), /not asking again before 10:09:00/);
+  t = Date.parse('2026-12-02T10:09:00Z');
+  await assert.rejects(lookup(), /not asking again before 10:17:00/);
+  assert.equal(searched(calls), 4);
+  t = Date.parse('2026-12-02T10:17:00Z');
+  // A good answer starts over; one that used up the last search waits for the reset first.
+  answer = { headers: { ...json, 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Date.parse('2026-12-02T10:18:00Z') / 1000) }, json: { total_count: 1, incomplete_results: false, items: [{ number: PRN }] } };
+  assert.deepEqual(await lookup(), []);
+  await assert.rejects(lookup(), /not asking again before 10:18:00/);
+  assert.equal(searched(calls), 5);
+  t = Date.parse('2026-12-02T10:18:00Z');
+  answer = { status: 429, headers: json, json: {} };
+  await assert.rejects(lookup(), /not asking again before 10:19:00/, 'the doubling started over after the good answer');
+  // A silly retry-after is capped at an hour, so a bad header can't stop the search for good.
+  t = Date.parse('2026-12-02T10:19:00Z');
+  answer = { status: 403, headers: { ...json, 'retry-after': '999999' }, json: {} };
+  await assert.rejects(lookup(), /not asking again before 11:19:00/);
+  assert.equal(searched(calls), 7);
+});
+
+test('#80: a limited search is temporary in verifyCi (never a verdict), and the back-off is per app', async () => {
+  let t = Date.parse('2026-12-02T10:00:00Z');
+  const gate = createSearchGate({ now: () => t });
+  const a = restWorld({ allPages: manyPages(), gate, searchRoute: () => ({ status: 403, headers: { 'content-type': 'application/json', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(t / 1000 + 120) }, json: {} }) });
+  const r = await check(viaRest(a.gh));
+  assert.equal(r.pass, false);
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /couldn't check which PRs share this commit \(GitHub's search is rate limited/);
+  // Another client in the same app (say, after a new token) waits too.
+  const b = restWorld({ allPages: manyPages(), gate, searchRoute: () => ({ json: { total_count: 1, incomplete_results: false, items: [{ number: PRN }] } }) });
+  assert.equal((await check(viaRest(b.gh))).temporary, true);
+  assert.equal(searched(b.calls), 0);
+  t += 121_000;
+  assert.equal((await check(viaRest(b.gh))).pass, true);
+  assert.equal(searched(b.calls), 1);
+  // Other GitHub reads never wait for the search gate.
+  gate.limited(new Headers({ 'retry-after': '600' }));
+  const c = restWorld({ gate });
+  assert.deepEqual(await otherPrsWithHead(c.gh, 'js-spec-hub', H, PRN), []);
+  assert.equal((await check(viaRest(c.gh))).pass, true);
 });
