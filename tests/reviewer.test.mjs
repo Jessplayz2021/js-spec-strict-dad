@@ -1272,7 +1272,12 @@ test('#83 Review next: moves one queued PR to the front, order only (running rev
   await until(() => h.held() === 1, '#3 last');
   h.releaseAll();
   await settle(ctx.reviewer);
-  assert.deepEqual(ctx.checkouts.map((c) => c.sha), [SHA('1'), SHA('2'), SHA('4'), SHA('3')]);
+  // #1 and #2 run side by side: each computes a real git patch-id and makes a temp folder before its
+  // checkout, so those two check out in either order (their launch order is runningAll, above).
+  // What Review next changed is strict: #4 checks out before #3.
+  const order = ctx.checkouts.map((c) => c.sha);
+  assert.deepEqual(order.slice(0, 2).sort(), [SHA('1'), SHA('2')], '#1 and #2 first, side by side');
+  assert.deepEqual(order.slice(2), [SHA('4'), SHA('3')], '#4 before #3, and nothing else');
   assert.equal(ctx.runs.length, 4, 'every review still ran in full');
 });
 
