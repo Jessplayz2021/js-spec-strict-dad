@@ -18,9 +18,10 @@ import { loadConfig, normalizeConfig } from './lib/config.mjs';
 import { StateStore } from './lib/state.mjs';
 import { createReviewer, defaultFileExists } from './lib/reviewer.mjs';
 import { findClaude, runClaude } from './lib/claude.mjs';
+import { findCodex, runCodex, codexEnv, checkCodexHome } from './lib/codex.mjs';
 import { checkoutCommit, basicHeader } from './lib/checkout.mjs';
 import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } from './lib/remote.mjs';
-import { demoGitHub, demoRunClaude, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
+import { demoGitHub, demoRunClaude, demoRunCodex, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
 import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
@@ -75,10 +76,13 @@ function readJson(req, max = 16 * 1024) {
 
 const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
 /**
- * /api/verify for IDM (marker v3). Strict request types; `valid` means the marker is authentic and
- * current: the MAC is right, the fields match the request, and the ledger's final tuple for
- * repo|pr|head|base equals the marker's tuple exactly. Whether that tuple is mergeable (verdict,
- * ci, cireason) is IDM's rule. Anything uncertain is { valid: false, reason }. -> { status, body }
+ * /api/verify for IDM (marker v3 and v4). Strict request types; `valid` means the marker is
+ * authentic and current: the MAC is right, the fields match the request, and the ledger's final
+ * tuple for repo|pr|head|base equals the marker's tuple exactly, including its version and (v4)
+ * reviewers: a v4 marker whose ledger entry has no reviewers is never valid. The answer carries
+ * `reviewers` (exactly as in the marker; null for v3) and `version` (3 or 4). Whether the tuple is
+ * mergeable (verdict, ci, cireason, and for v4 the routing rule) is IDM's rule. Anything uncertain
+ * is { valid: false, reason }. -> { status, body }
  */
 export function verifyRequest(b, key, ledger) {
   const bad = { status: 400, body: { valid: false, reason: 'bad-request' } };
@@ -90,7 +94,7 @@ export function verifyRequest(b, key, ledger) {
   try {
     const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base });
     if (!r.ok) return { status: 200, body: { valid: false, reason: r.reason } };
-    const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha };
+    const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha, reviewers: r.reviewers, version: r.version };
     const no = (reason) => ({ status: 200, body: { valid: false, reason, ...fields } });
     if (!ledger) return no('no-ledger');
     const lk = ledgerKey(r.repo, r.pr, r.head, r.base);
@@ -101,6 +105,18 @@ export function verifyRequest(b, key, ledger) {
   } catch {
     return { status: 200, body: { valid: false, reason: 'error' } };
   }
+}
+
+/**
+ * The reviewer setup for the page and the terminal (js-spec-idm#102): which reviewers are on, the
+ * marker version, and who built what. `codex`: findCodex()'s answer when Codex is on, if known.
+ */
+export function reviewersInfo(config, codex = null) {
+  const on = config.reviewers.codex.enabled;
+  const codexWord = on ? (codex?.error ? 'on, but not found' : 'on') : 'off';
+  const builders = Object.entries(config.builderLogins).map(([l, b]) => `${l} = ${b}`).join(', ') || 'none';
+  const line = `Claude${config.reviewers.claude.enabled ? '' : ' (off)'} + Codex (${codexWord}). Marker v${config.markerVersion}${config.markerVersion === 4 ? `; builders: ${builders}` : '; Claude reviews every PR'}.`;
+  return { line, markerVersion: config.markerVersion, claude: config.reviewers.claude.enabled, codex: on, codexError: on && codex?.error ? codex.error : null, builderLogins: config.builderLogins, warnings: [...(config.warnings ?? [])] };
 }
 
 export function healthCorsAllowed(origin, remote = REMOTE_OFF) {
@@ -311,18 +327,19 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   if (demo) {
     key = crypto.randomBytes(32); // demo only, never saved
     ledger = new Ledger(null);
-    config = normalizeConfig({ pollSeconds: 3600, missingCiMinutes: 1 });
+    // The demo shows the dual reviewer (js-spec-idm#102): marker v4, and a made-up Codex.
+    config = normalizeConfig({ pollSeconds: 3600, missingCiMinutes: 1, markerVersion: 4, reviewers: { codex: { enabled: true } }, codexHome: path.join(ROOT, 'demo-codex-home-not-used') });
     const gh = demoGitHub();
     auth = createAuth({ readToken: async () => ({ token: 'demo-token-not-real', ghPath: 'demo' }), makeClient: () => gh });
     await auth.connect();
     reviewer = createReviewer({
       config, state: new StateStore(null), ledger, log,
-      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, trustedShas: () => new Set([DEMO_WORKFLOW_SHA]), jwks: () => demoJwks, findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, checkout: demoCheckout, fileExists: defaultFileExists },
+      deps: { gh: auth.gh, login: auth.login, token: auth.token, key: () => key, trustedShas: () => new Set([DEMO_WORKFLOW_SHA]), jwks: () => demoJwks, findClaude: () => ({ path: 'demo', version: 'demo' }), runClaude: demoRunClaude, findCodex: () => ({ path: 'demo', version: 'demo' }), runCodex: demoRunCodex, checkout: demoCheckout, fileExists: defaultFileExists },
     });
   } else {
     const loaded = loadConfig(path.join(ROOT, 'config.json'));
     config = loaded.config;
-    if (loaded.problem) log.warn(loaded.problem);
+    if (loaded.problem) for (const line of loaded.problem.split(/\r?\n/)) log.warn(line);
     const k = await loadOrCreateKey();
     key = k.key;
     if (k.error) log.error(`  Signing key: ${k.error}`);
@@ -347,6 +364,14 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
         jwks: () => jwks,
         findClaude: () => findClaude({ override: config.claudePath }),
         runClaude: (opts) => runClaude(opts),
+        // Codex (js-spec-idm#102): the CLI and the reviewer's own CODEX_HOME must both be right.
+        findCodex: () => {
+          const c = findCodex({ override: config.codexPath });
+          if (c.error) return c;
+          const h = checkCodexHome(config.codexHome);
+          return h.error ? h : c;
+        },
+        runCodex: (opts) => runCodex({ ...opts, env: codexEnv(process.env, { codexHome: config.codexHome }) }),
         checkout: (opts) => checkoutCommit(opts),
         fileExists: defaultFileExists,
         githubStatus,
@@ -354,9 +379,10 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     });
   }
   const claudeInfo = () => {
-    if (demo) return { version: 'demo', signingKey: true };
+    if (demo) return { version: 'demo', signingKey: true, reviewers: reviewersInfo(config, { version: 'demo' }) };
     const c = findClaude({ override: config.claudePath });
-    return { ...(c.error ? { error: c.error } : { version: c.version }), signingKey: Boolean(key) };
+    const x = config.reviewers.codex.enabled ? findCodex({ override: config.codexPath }) : null;
+    return { ...(c.error ? { error: c.error } : { version: c.version }), signingKey: Boolean(key), reviewers: reviewersInfo(config, x) };
   };
   const remote = demo ? REMOTE_OFF : loadRemote();
   const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus });
@@ -371,6 +397,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   log.info(`  Status page: http://127.0.0.1:${PORT}`);
   log.info(`  GitHub:      ${a.state === 'ok' ? `signed in as ${a.login}` : a.message}`);
   log.info(`  Reviews:     ${config.dailyCap} a day at most, ${config.concurrency === 1 ? 'one at a time' : `up to ${config.concurrency} at a time`}, diffs up to ${config.maxDiffKB} KB`);
+  log.info(`  Reviewers:   ${reviewersInfo(config).line}`);
   log.info(`  ${remoteBanner(PORT, remote)}\n`);
   if (open) openBrowser(PORT);
   return { server, reviewer, auth, close: () => { reviewer.stop(); return new Promise((r) => server.close(r)); } };

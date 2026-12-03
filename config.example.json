@@ -15,6 +15,15 @@
   "claudePath": "",
   "model": "",
   "effort": "",
+  "markerVersion": 3,
+  "reviewers": {
+    "claude": { "enabled": true, "model": "", "effort": "" },
+    "codex": { "enabled": false, "model": "", "effort": "" }
+  },
+  "builderLogins": { "jsspec-agent": "claude" },
+  "codexDailyCap": 20,
+  "codexPath": "",
+  "codexHome": "",
   "agentLogins": [],
   "agentLabels": ["agent: loki", "agent: claude"],
   "agentBranchPrefixes": ["loki/", "claude/", "agent/", "bot/", "codex/"]

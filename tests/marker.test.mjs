@@ -4,8 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath } from '../lib/marker.mjs';
-import { Ledger, ledgerKey, contentKey, patchContentKey, contentKeysOf } from '../lib/ledger.mjs';
+import { makeMarker, verifyMarker, macFor, loadOrCreateKey, restrictToOwner, keyPath, satisfiesRouting, builderOf, reviewersString } from '../lib/marker.mjs';
+import { Ledger, ledgerKey, contentKey, patchContentKey, contentKeysOf, checkLedgerShape } from '../lib/ledger.mjs';
 import { readTrustedShas, readTrustPolicy, trustedPipelinePath } from '../lib/trust.mjs';
 import { tmpDir } from './helpers.mjs';
 
@@ -23,7 +23,7 @@ test('marker v3: exact format and MAC payload (with cireason), repo lowercased, 
   const mac = crypto.createHmac('sha256', key).update(`v3|jessplayz2021/js-spec-hub|12|${H}|main|${BS}|pass|pass|none|${WF}`).digest('hex');
   assert.ok(m.endsWith(`mac=${mac} -->`));
   assert.equal(macFor(key, { ...fields, repo: 'jessplayz2021/js-spec-hub' }), mac);
-  assert.deepEqual(verifyMarker(body(m), key, expect), { ok: true, ...fields, repo: 'jessplayz2021/js-spec-hub' });
+  assert.deepEqual(verifyMarker(body(m), key, expect), { ok: true, ...fields, repo: 'jessplayz2021/js-spec-hub', version: 3, reviewers: null });
   assert.equal(verifyMarker(m, key, { ...expect, repo: 'JESSPLAYZ2021/JS-SPEC-HUB' }).ok, true, 'repo compare is case-insensitive');
 });
 
@@ -298,4 +298,85 @@ test('key: on Windows icacls removes inherited access and grants only the user (
 test('key: default location is %USERPROFILE%\\.jsspec\\strict-dad.key', () => {
   assert.match(keyPath({}).replace(/\\/g, '/'), /\/\.jsspec\/strict-dad\.key$/);
   assert.equal(keyPath({ STRICT_DAD_KEY_FILE: 'X' }), 'X');
+});
+
+// ---------- marker v4 (js-spec-idm#102) ----------
+
+const V4F = { ...fields, version: 4, reviewers: 'claude:pass,codex:pass' };
+
+test('marker v4: exact format, the MAC covers reviewers, and verify returns reviewers and version', () => {
+  const m = makeMarker({ key, ...V4F });
+  assert.match(m, /^<!-- strict-dad:v4 repo=jessplayz2021\/js-spec-hub pr=12 head=c{40} base=main basesha=b{40} verdict=pass ci=pass cireason=none wf=e{40} reviewers=claude:pass,codex:pass mac=[0-9a-f]{64} -->$/);
+  const mac = crypto.createHmac('sha256', key).update(`v4|jessplayz2021/js-spec-hub|12|${H}|main|${BS}|pass|pass|none|${WF}|claude:pass,codex:pass`).digest('hex');
+  assert.ok(m.endsWith(`mac=${mac} -->`));
+  assert.deepEqual(verifyMarker(body(m), key, expect), { ok: true, ...fields, repo: 'jessplayz2021/js-spec-hub', version: 4, reviewers: 'claude:pass,codex:pass' });
+  // The reviewers are signed: changing them breaks the MAC.
+  assert.equal(verifyMarker(m.replace('reviewers=claude:pass,codex:pass', 'reviewers=claude:pass'), key, expect).reason, 'bad-mac');
+  // A v4 MAC under a v3 name (or the other way round) never verifies.
+  assert.equal(verifyMarker(m.replace('strict-dad:v4', 'strict-dad:v3'), key, expect).ok, false);
+  // v3 and v4 in one body: a duplicate.
+  assert.equal(verifyMarker(`${makeMarker({ key, ...fields })}\n${m}`, key, expect).reason, 'duplicate-marker');
+});
+
+test('marker v4: the reviewers field rules (format, order, consistency with the verdict), in make and verify', () => {
+  const ok = (r, verdict = 'pass') => makeMarker({ key, ...fields, verdict, version: 4, reviewers: r });
+  for (const r of ['claude:pass', 'codex:pass', 'claude:pass,codex:pass']) assert.equal(verifyMarker(ok(r), key, expect).reviewers, r);
+  for (const r of ['none', 'claude:fail', 'codex:fail', 'claude:pass,codex:fail', 'claude:fail,codex:fail', 'claude:pass']) assert.equal(verifyMarker(ok(r, 'fail'), key, expect).verdict, 'fail');
+  const bad = [['codex:pass,claude:pass', 'bad-reviewers'], ['claude:pass,claude:pass', 'bad-reviewers'], ['claude:pass, codex:pass', 'bad-reviewers'], ['gpt:pass', 'bad-reviewers'], ['Claude:pass', 'bad-reviewers'], ['', 'bad-reviewers'], [undefined, 'bad-reviewers'], ['none', 'pass-without-all-reviewers-passing'], ['claude:pass,codex:fail', 'pass-without-all-reviewers-passing']];
+  for (const [r, reason] of bad) assert.throws(() => ok(r), new RegExp(reason), String(r));
+  assert.throws(() => makeMarker({ key, ...fields, version: 3, reviewers: 'claude:pass' }), /reviewers-in-v3/);
+  assert.throws(() => makeMarker({ key, ...fields, version: 5 }), /bad-version/);
+  // verify checks the same rules on a marker signed with the right key (a forged-but-signed bad tuple).
+  const forge = (r, verdict) => {
+    const f = { ...fields, repo: 'jessplayz2021/js-spec-hub', verdict, version: 4, reviewers: r };
+    return `<!-- strict-dad:v4 repo=${f.repo} pr=12 head=${H} base=main basesha=${BS} verdict=${verdict} ci=pass cireason=none wf=${WF} reviewers=${r} mac=${macFor(key, f)} -->`;
+  };
+  assert.equal(verifyMarker(forge('claude:pass,codex:fail', 'pass'), key, expect).reason, 'pass-without-all-reviewers-passing');
+  assert.equal(verifyMarker(forge('none', 'pass'), key, expect).reason, 'pass-without-all-reviewers-passing');
+  assert.equal(verifyMarker(forge('codex:pass,claude:pass', 'pass'), key, expect).reason, 'bad-reviewers');
+});
+
+test('marker v4: the routing rule, builderOf and reviewersString', () => {
+  const table = [
+    ['claude', 'claude:pass,codex:pass', true], ['claude', 'claude:pass', false], ['claude', 'codex:pass', false],
+    ['codex', 'claude:pass', true], ['codex', 'claude:pass,codex:pass', false], ['codex', 'codex:pass', false],
+    [undefined, 'claude:pass', true], [undefined, 'codex:pass', true], [undefined, 'claude:pass,codex:pass', false], [undefined, 'none', false],
+    ['gpt', 'claude:pass', false],
+  ];
+  for (const [b, r, want] of table) assert.equal(satisfiesRouting(b, r), want, `${b} ${r}`);
+  const map = { 'jsspec-agent': 'claude', 'jsspec-codex': 'codex', weird: 'gpt' };
+  assert.equal(builderOf('JsSpec-Agent', map), 'claude');
+  assert.equal(builderOf('jsspec-codex', map), 'codex');
+  assert.equal(builderOf('Jessplayz2021', map), undefined);
+  assert.equal(builderOf('weird', map), undefined);
+  assert.equal(builderOf('__proto__', map), undefined);
+  assert.equal(builderOf(undefined, map), undefined);
+  assert.equal(reviewersString({ codex: 'pass', claude: 'fail' }), 'claude:fail,codex:pass');
+  assert.equal(reviewersString({}), 'none');
+});
+
+test('ledger v4: entries keep version and reviewers; a re-sign carries the reviewers over; the shape check enforces them', (t) => {
+  const file = path.join(tmpDir(t), 'ledger.json');
+  const l = new Ledger(file);
+  const k = ledgerKey('Jessplayz2021/js-spec-hub', 12, H, 'main');
+  const base = { verdict: 'pass', ci: 'pass', cireason: 'none', wf: WF, basesha: BS };
+  const e = l.record(k, { ...base, version: 4, reviewers: 'claude:pass,codex:pass' });
+  assert.equal(e.version, 4);
+  assert.equal(e.reviewers, 'claude:pass,codex:pass');
+  assert.equal(new Ledger(file).final(k).reviewers, 'claude:pass,codex:pass', 'saved');
+  // Re-sign for a newer pipeline: same base SHA, so the reviewers must stay.
+  assert.throws(() => l.record(k, { ...base, wf: 'f'.repeat(40), version: 4, reviewers: 'claude:pass' }), /carry over the earlier reviewers/);
+  assert.equal(l.record(k, { ...base, wf: 'f'.repeat(40), version: 4, reviewers: 'claude:pass,codex:pass' }).wf, 'f'.repeat(40));
+  assert.throws(() => l.record(ledgerKey('Jessplayz2021/js-spec-hub', 13, H, 'main'), { ...base, version: 4, reviewers: 'claude:pass,codex:fail' }), /valid reviewers/);
+  assert.throws(() => l.record(ledgerKey('Jessplayz2021/js-spec-hub', 13, H, 'main'), { ...base, version: 4 }), /valid reviewers/);
+  // A v3 entry has none.
+  const v3 = l.record(ledgerKey('Jessplayz2021/js-spec-hub', 14, H, 'main'), base);
+  assert.equal(v3.version, 3);
+  assert.equal(v3.reviewers, null);
+  const shape = (h) => ({ entries: { [k]: [{ result: 'pass', ...base, ...h }] } });
+  assert.throws(() => checkLedgerShape(shape({ version: 4 })), /v4 entry has bad reviewers/);
+  assert.throws(() => checkLedgerShape(shape({ version: 4, reviewers: 'none' })), /v4 entry has bad reviewers/);
+  assert.throws(() => checkLedgerShape(shape({ version: 3, reviewers: 'claude:pass' })), /v3 entry has reviewers/);
+  assert.throws(() => checkLedgerShape(shape({ version: 7 })), /marker version/);
+  assert.equal(checkLedgerShape(shape({})), true, 'older entries (no version) are v3');
 });
