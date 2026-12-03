@@ -1006,10 +1006,17 @@ test('self-change blocker: a real high finding next to the self-change (pull_req
 function heldRuns(answer = PASS) {
   const held = [];
   return {
-    run: (o) => new Promise((resolve) => { held.push(() => resolve(verdictRun(answer)(o))); }),
+    run: (o) => new Promise((resolve) => { held.push({ prompt: o.prompt, go: () => resolve(verdictRun(answer)(o)) }); }),
     held: () => held.length,
-    releaseOne: () => held.shift()?.(),
-    releaseAll: () => { while (held.length) held.shift()(); },
+    releaseOne: () => held.shift()?.go(),
+    /** Finish the held run for one head SHA. Parallel reviews reach the CLI in no fixed order (each
+     *  first makes its own temp work folder), so a test that needs a particular PR to finish says which. */
+    releaseFor: (sha) => {
+      const i = held.findIndex((x) => x.prompt.includes(sha));
+      assert.ok(i >= 0, `no held run for ${sha}`);
+      held.splice(i, 1)[0].go();
+    },
+    releaseAll: () => { while (held.length) held.shift().go(); },
   };
 }
 async function until(cond, label = 'the condition') {
@@ -1257,8 +1264,8 @@ test('#83 Review next: moves one queued PR to the front, order only (running rev
   assert.equal(audit[0].from, 2);
   assert.equal(audit[0].to, 1);
 
-  // When a place frees up, #4 goes before #3.
-  h.releaseOne();
+  // When a place frees up (#1 finishes), #4 goes before #3.
+  h.releaseFor(SHA('1'));
   await until(() => h.held() === 2, '#4 starting');
   assert.deepEqual(numbers(ctx.reviewer.snapshot().runningAll), [2, 4]);
   h.releaseAll();
