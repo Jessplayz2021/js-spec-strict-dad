@@ -1713,38 +1713,44 @@ test('#102 agentLogins accept the same [bot] form, and only that form', () => {
   assert.equal(isAgentPr(pr({ user: 'jsspec-codex-agent' }), c), false, 'without [bot] it is another login');
 });
 
-test('#102 a v3 pass re-signed at v4: kept when it meets the routing rule, reviewed afresh when it doesn\'t (never waits forever)', async (t) => {
+test('#102 re-signing after the switch to v4: a v3 verdict is re-signed as v3 (no AI run, never a wait), a v4 one keeps its reviewers', async (t) => {
   const M2 = SHA('2');
-  const onM2 = run(SHA('a'), { id: 4242, created_at: '2026-12-01T11:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: M2 }] });
-  // Built by Claude: a v3 pass was Claude's alone, which a Claude-built PR can't pass on at v4.
-  const ledger = new Ledger(null);
-  const v3 = setup(t, { w: byAgent(), ledger });
-  await once(v3);
-  assert.equal(ledger.final(K()).version, 3);
-  const w2 = world({ repos: { 'js-spec-hub': [pr({ user: 'jsspec-agent' })] }, runs: { [SHA('a')]: [run(SHA('a')), onM2] } });
-  const ctx = setup(t, { w: w2, ledger, config: V4, trustedShas: () => new Set([WF, M2]) });
-  await once(ctx);
-  assert.equal(ctx.runs.length, 1, 'Claude reviews again');
-  assert.equal(ctx.codexRuns.length, 1, 'and Codex reviews for the first time');
-  const v = signed(ctx);
-  assert.equal(v.ok, true, v.reason);
-  assert.equal(v.version, 4);
-  assert.equal(v.wf, M2);
-  assert.equal(v.reviewers, 'claude:pass,codex:pass');
-  assert.doesNotMatch(lastReview(w2), /re-signed for a newer pipeline run/);
-  assert.equal(ctx.w.written.statuses.at(-1).body.state, 'success');
-  assert.equal(ledger.history(K()).length, 2);
-  // Built by Jess: Claude alone is enough, so the earlier verdict stands and no AI runs.
-  const ledgerJ = new Ledger(null);
-  await once(setup(t, { w: world(), ledger: ledgerJ }));
-  const wJ = world({ runs: { [SHA('a')]: [run(SHA('a')), onM2] } });
-  const j = setup(t, { w: wJ, ledger: ledgerJ, config: V4, trustedShas: () => new Set([WF, M2]) });
-  await once(j);
-  assert.equal(j.runs.length, 0);
-  assert.equal(j.codexRuns.length, 0);
-  const vj = signed(j);
-  assert.equal(vj.ok, true, vj.reason);
-  assert.equal(vj.version, 4);
-  assert.equal(vj.reviewers, 'claude:pass');
-  assert.match(lastReview(wJ), /re-signed for a newer pipeline run/);
+  const onM2 = (over = {}) => run(SHA('a'), { id: 4242, created_at: '2026-12-01T11:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: M2 }], ...over });
+  const agentWorld = (runs, over = {}) => world({ repos: { 'js-spec-hub': [pr({ user: 'jsspec-agent' })] }, runs: { [SHA('a')]: runs }, ...over });
+  // A Claude-built PR passed at v3 (Claude alone). Its verdict is final for this commit and base,
+  // so a newer pipeline re-signs it as v3 rather than waiting for a v4 pass that can't happen.
+  // Green: a newer run on a newly trusted pipeline. CI failed: that newer run is missing a job
+  // (before #102 this was re-signed with ci=fail, and still is).
+  for (const [what, over, ci] of [['green', {}, 'pass'], ['CI failed', { jobs: [JOBS[0]] }, 'fail']]) {
+    const ledger = new Ledger(null);
+    await once(setup(t, { w: byAgent(), ledger }));
+    assert.equal(ledger.final(K()).version, 3, what);
+    const ctx = setup(t, { w: agentWorld([run(SHA('a')), onM2()], over), ledger, config: V4, trustedShas: () => new Set([WF, M2]) });
+    await once(ctx);
+    assert.equal(ctx.runs.length, 0, `${what}: no new Claude run`);
+    assert.equal(ctx.codexRuns.length, 0, `${what}: no Codex run`);
+    const v = signed(ctx);
+    assert.equal(v.ok, true, `${what}: ${v.reason}`);
+    assert.equal(v.version, 3, what);
+    assert.equal(v.verdict, 'pass', what);
+    assert.equal(v.ci, ci, what);
+    assert.equal(v.wf, ci === 'pass' ? M2 : 'none', what);
+    assert.match(lastReview(ctx.w), /<!-- strict-dad:v3 /, what);
+    assert.match(lastReview(ctx.w), /re-signed for a newer pipeline run/, what);
+    assert.equal(ledger.history(K()).length, 2, what);
+    assert.equal(ledger.final(K()).version, 3, what);
+    assert.equal(ctx.w.written.statuses.at(-1).body.state, ci === 'pass' ? 'success' : 'failure', what);
+  }
+  // A v4 entry is re-signed as v4 with its reviewers carried over, and no AI runs.
+  const ledger4 = new Ledger(null);
+  await once(setup(t, { w: byAgent(), ledger: ledger4, config: V4 }));
+  assert.equal(ledger4.final(K()).reviewers, 'claude:pass,codex:pass');
+  const c4 = setup(t, { w: agentWorld([run(SHA('a')), onM2()]), ledger: ledger4, config: V4, trustedShas: () => new Set([WF, M2]) });
+  await once(c4);
+  assert.equal(c4.runs.length + c4.codexRuns.length, 0);
+  const v4 = signed(c4);
+  assert.equal(v4.ok, true, v4.reason);
+  assert.equal(v4.version, 4);
+  assert.equal(v4.reviewers, 'claude:pass,codex:pass');
+  assert.equal(v4.wf, M2);
 });

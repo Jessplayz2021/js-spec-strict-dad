@@ -2,7 +2,6 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -187,29 +186,6 @@ test('parseCodexOutput: ANY command, file change or tool call is a fail (ranComm
   }
 });
 
-// Planted programs (the known gap: Codex runs commands, Claude's reviewer never does). Strict Dad
-// runs Codex in an empty folder with NoDefaultCurrentDirectoryInExePath=1 and absolute PATH entries
-// only. This checks the Windows side of that: from INSIDE a checkout that plants git/rg/node/where
-// as .cmd/.bat (root and a subfolder), cmd.exe with codexEnv() never runs them; without the variable
-// it would (so the test can tell). The real CLI refuses every command anyway (README).
-test('planted git/rg/node/where in the checkout never run under codexEnv (Windows cmd.exe lookup)', { skip: process.platform !== 'win32' }, (t) => {
-  const root = tmpDir(t);
-  const marks = tmpDir(t);
-  const sub = path.join(root, 'sub');
-  fs.mkdirSync(sub);
-  for (const dir of [root, sub]) {
-    for (const n of ['git', 'rg', 'node', 'where']) {
-      for (const ext of ['.cmd', '.bat']) fs.writeFileSync(path.join(dir, `${n}${ext}`), `@echo PLANTED-RAN ${n}${ext}>>"${path.join(marks, 'ran.txt')}"\r\n@echo PLANTED-RAN\r\n`);
-    }
-  }
-  const runIn = (cwd, env) => {
-    try { return execFileSync(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', 'git --version & rg --version & node --version & where git'], { cwd, env, encoding: 'utf8', windowsHide: true, timeout: 30000 }); } catch (err) { return `${err.stdout ?? ''}${err.stderr ?? ''}`; }
-  };
-  const safe = codexEnv(process.env, { codexHome: ABS('sd-home') });
-  for (const dir of [root, sub]) assert.doesNotMatch(runIn(dir, safe), /PLANTED-RAN/, dir);
-  assert.equal(fs.existsSync(path.join(marks, 'ran.txt')), false, 'no planted program ran');
-  // Control: the same lookup without the variable finds the planted git.cmd in the current folder.
-  const unsafe = { ...safe };
-  delete unsafe.NoDefaultCurrentDirectoryInExePath;
-  assert.match(runIn(root, unsafe), /PLANTED-RAN/);
-});
+// Planted programs: the Windows lookup under codexEnv (NoDefaultCurrentDirectoryInExePath=1,
+// absolute PATH entries only; asserted above) is a manual check in the README, because proving it
+// needs a shell (cmd.exe), and tests here never run one.
