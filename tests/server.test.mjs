@@ -79,6 +79,7 @@ const LK = ledgerKey(F.repo, 4, H, 'main');
 const req = (marker, over = {}) => ({ repo: F.repo, pr: 4, head: H, base: 'main', marker, ...over });
 const post = (port, body, headers = { 'X-Strict-Dad': '1' }) => request(port, '/api/verify', { method: 'POST', headers, body });
 const tuple = (f) => ({ verdict: f.verdict, ci: f.ci, cireason: f.cireason, wf: f.wf, basesha: f.basesha });
+const V3 = { reviewers: null, version: 3 };
 
 test('/api/verify v3: valid only with a good MAC, matching fields and the exact ledger tuple; returns cireason', async (t) => {
   const ledger = new Ledger(null);
@@ -86,10 +87,10 @@ test('/api/verify v3: valid only with a good MAC, matching fields and the exact 
   const marker = `review
 
 ${makeMarker({ key: KEY, ...F })}`;
-  assert.deepEqual((await post(port, req(marker))).json, { valid: false, reason: 'not-in-ledger', ...tuple(F) }, 'a correct marker the reviewer never recorded');
+  assert.deepEqual((await post(port, req(marker))).json, { valid: false, reason: 'not-in-ledger', ...tuple(F), ...V3 }, 'a correct marker the reviewer never recorded');
   ledger.record(LK, tuple(F));
   const ok = await post(port, req(marker));
-  assert.deepEqual(ok.json, { valid: true, ...tuple(F) });
+  assert.deepEqual(ok.json, { valid: true, ...tuple(F), ...V3 });
   assert.equal((await post(port, req(marker.replace('verdict=pass', 'verdict=fail')))).json.reason, 'bad-mac');
   assert.equal((await post(port, req(marker, { head: 'd'.repeat(40) }))).json.reason, 'wrong-head');
   assert.equal((await post(port, req(marker, { base: 'release' }))).json.reason, 'wrong-base');
@@ -105,7 +106,7 @@ test('/api/verify v3: a self-change or failed tuple is valid (authentic) when th
   const { port } = await serve(t, { ledger });
   const self = { ...F, ci: 'fail', cireason: 'self-change' };
   ledger.record(LK, tuple(self));
-  assert.deepEqual((await post(port, req(makeMarker({ key: KEY, ...self })))).json, { valid: true, ...tuple(self) });
+  assert.deepEqual((await post(port, req(makeMarker({ key: KEY, ...self })))).json, { valid: true, ...tuple(self), ...V3 });
   // A marker for any other tuple of the same pair (e.g. a forged "none") is never valid.
   assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-mismatch');
   assert.equal((await post(port, req(makeMarker({ key: KEY, ...self, verdict: 'fail' })))).json.reason, 'ledger-mismatch');
@@ -125,6 +126,25 @@ test('/api/verify v3: strict request types, 400 otherwise; 413 when too big; hea
   assert.equal(huge.status, 413);
   assert.equal((await post(port, req(m), {})).status, 403, 'needs the app header');
   assert.equal((await request(port, '/api/verify', { method: 'GET' })).status, 404);
+});
+
+test('/api/verify v4: returns reviewers and version; the ledger must hold exactly those reviewers', async (t) => {
+  const ledger = new Ledger(null);
+  const { port } = await serve(t, { ledger });
+  const F4 = { ...F, version: 4, reviewers: 'claude:pass,codex:pass' };
+  const marker = `review\n\n${makeMarker({ key: KEY, ...F4 })}`;
+  ledger.record(LK, { ...tuple(F), version: 4, reviewers: 'claude:pass,codex:pass' });
+  assert.deepEqual((await post(port, req(marker))).json, { valid: true, ...tuple(F), reviewers: 'claude:pass,codex:pass', version: 4 });
+  // Signed with other reviewers than the ledger holds: no.
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F, version: 4, reviewers: 'claude:pass' })))).json.reason, 'ledger-mismatch');
+  // A v4 marker whose ledger entry has no reviewers (a v3 entry): no. And a v3 marker against a v4 entry: no.
+  const v3ledger = new Ledger(null);
+  v3ledger.record(LK, tuple(F));
+  const s2 = await serve(t, { ledger: v3ledger });
+  assert.equal((await post(s2.port, req(marker))).json.reason, 'ledger-mismatch');
+  assert.equal((await post(port, req(makeMarker({ key: KEY, ...F })))).json.reason, 'ledger-mismatch');
+  // v3 is still accepted (until IDM's switch): reviewers null, version 3.
+  assert.deepEqual((await post(s2.port, req(makeMarker({ key: KEY, ...F })))).json, { valid: true, ...tuple(F), ...V3 });
 });
 
 test('/api/verify with no key loaded says so (valid:false)', async (t) => {
@@ -213,9 +233,13 @@ test('demo mode starts on its own port, reviews made-up PRs and sends nothing an
     const r = await request(port, '/api/state');
     assert.equal(r.json.demo, true);
     assert.deepEqual(r.json.github, { banner: null }, 'the demo never reads the hub');
-    for (let i = 0; i < 100 && s.reviewer.snapshot().recent.length < 3; i += 1) await new Promise((res) => setTimeout(res, 100));
+    for (let i = 0; i < 100 && s.reviewer.snapshot().recent.length < 4; i += 1) await new Promise((res) => setTimeout(res, 100));
     const states = s.reviewer.snapshot().recent.map((x) => `${x.repo}:${x.state}`).sort();
-    assert.deepEqual(states, ['js-spec-hub:success', 'js-spec-matsumi:success', 'js-spec-radar:failure']);
+    assert.deepEqual(states, ['js-spec-council:success', 'js-spec-hub:success', 'js-spec-matsumi:success', 'js-spec-radar:failure']);
+    // The demo runs marker v4 with a made-up Codex; the agent-built PR got both reviews.
+    assert.match(r.json.claude.reviewers.line, /Codex \(on\)\. Marker v4/);
+    const council = s.reviewer.snapshot().recent.find((x) => x.repo === 'js-spec-council');
+    assert.equal(council.reviewers, 'claude:pass,codex:pass');
   } finally {
     await s.close();
   }

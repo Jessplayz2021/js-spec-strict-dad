@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { findClaude, buildArgs, claudeEnv, runClaude, parseOutput, READ_ONLY_TOOLS, DENIED_TOOLS, SYSTEM_PROMPT } from '../lib/claude.mjs';
+import { findClaude, buildArgs, claudeEnv, runClaude, parseOutput, usageLimitBeforeOutput, READ_ONLY_TOOLS, DENIED_TOOLS, SYSTEM_PROMPT } from '../lib/claude.mjs';
 import { FAKE_TOKEN, tmpDir } from './helpers.mjs';
 
 const fakeFs = (dirs, exes) => ({
@@ -129,4 +129,28 @@ test('final 6: buildArgs passes the checkout with --add-dir (absolute paths only
   assert.equal(a[a.indexOf('--add-dir') + 1], dir);
   assert.equal(buildArgs().includes('--add-dir'), false);
   assert.throws(() => buildArgs({ checkoutDir: 'relative/co' }), /absolute/);
+});
+
+// js-spec-idm#102: how the CLI's JSON reports a usage limit (claude 2.1.x), pinned. Only a limit
+// before any review (at most one turn) is "couldn't start", which lets Codex stand in on Jess's PRs.
+test('parseOutput: a usage/rate limit before any review is couldntStart; every other error is a plain fail', () => {
+  const limit = (over) => parseOutput(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, num_turns: 1, total_cost_usd: 0, ...over }));
+  assert.equal(limit({ api_error_status: 429, result: 'You’ve hit your session limit · resets 3pm' }).couldntStart, true);
+  assert.equal(limit({ result: 'You\'ve hit your weekly limit · resets Mon' }).couldntStart, true);
+  assert.equal(limit({ result: 'Claude AI usage limit reached|1764000000' }).couldntStart, true);
+  assert.equal(limit({ api_error_type: 'rate_limit_error', result: 'API Error: 429' }).couldntStart, true);
+  assert.equal(limit({ num_turns: 0, api_error_status: 429, result: 'x' }).couldntStart, true);
+  for (const over of [
+    { api_error_status: 429, result: 'You’ve hit your session limit', num_turns: 6 }, // after it started reviewing
+    { api_error_status: 500, result: 'API Error: 500' },
+    { api_error_status: 529, result: 'Overloaded' },
+    { result: 'Something else went wrong' },
+    { subtype: 'error_max_turns' },
+  ]) {
+    const r = limit(over);
+    assert.equal(r.ok, false);
+    assert.ok(!r.couldntStart, JSON.stringify(over));
+  }
+  assert.ok(!parseOutput(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'You’ve hit your session limit', num_turns: 1 })).couldntStart, 'a normal answer saying it is not an error');
+  assert.equal(usageLimitBeforeOutput(null), false);
 });

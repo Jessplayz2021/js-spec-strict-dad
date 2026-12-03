@@ -8,9 +8,9 @@ Every JS Spec pull request goes through three things:
 | --- | --- | --- |
 | `strict-dad/tests` | GitHub Actions | `node --check` on every `.js/.mjs/.cjs`, then `npm test` |
 | `strict-dad/security` | GitHub Actions | cheap, strict pattern checks on what the PR changes |
-| `strict-dad/ai-review` | the local reviewer on Jess's PC | verifies the two above **from the workflow runs themselves**, runs an independent read-only Claude Code review, and signs the whole result |
+| `strict-dad/ai-review` | the local reviewer on Jess's PC | verifies the two above **from the workflow runs themselves**, runs an independent read-only Claude Code review (and, once switched on, a read-only Codex review; see "Two reviewers"), and signs the whole result |
 
-**Statuses are hints for people, not proof.** Any workflow can post a status as `github-actions[bot]`, and Loki (ChatGPT's GitHub connector) acts as Jess's own account. So the reviewer is the single signer of a complete verdict: every review comment ends with a **marker v3** signed by a key that only exists on Jess's PC. IDM merges only on a valid signed marker, and re-checks the workflow runs itself as well.
+**Statuses are hints for people, not proof.** Any workflow can post a status as `github-actions[bot]`, and Loki (ChatGPT's GitHub connector) acts as Jess's own account. So the reviewer is the single signer of a complete verdict: every review comment ends with a **marker v3** (or **v4**, once `markerVersion` is 4) signed by a key that only exists on Jess's PC. IDM merges only on a valid signed marker, and re-checks the workflow runs itself as well.
 
 Plain Node, zero dependencies, ES modules, `node:test`. Part of **JS Spec**, the family of small local apps by [Jessplayz2021](https://github.com/Jessplayz2021).
 
@@ -127,6 +127,28 @@ mac = lowercase hex HMAC-SHA256(key, "v3|repo|pr|head|base|basesha|verdict|ci|ci
 - **The AI verdict is independent:** Strict Dad never turns it into a fail because the PR touches sensitive paths. Jess decides those in IDM. A planted verdict marker in the PR still fails the AI verdict.
 - v2 markers are not accepted anywhere.
 
+### Marker v4 (js-spec-idm#102)
+
+v4 is v3 plus one field, `reviewers`, before `mac`. Strict Dad writes it only with `markerVersion: 4`; `/api/verify` and the ledger accept v3 and v4 either way.
+
+```
+<!-- strict-dad:v4 repo=<owner/name lowercase> pr=<n> head=<H> base=<B> basesha=<BS> verdict=<pass|fail> ci=<pass|fail> cireason=<none|self-change|failed> wf=<sha or none> reviewers=<R> mac=<64 hex> -->
+mac = lowercase hex HMAC-SHA256(key, "v4|repo|pr|head|base|basesha|verdict|ci|cireason|wf|reviewers")
+```
+
+- `R` is `none` (no AI review ran: CI failed, an inspection failed, or the content had already failed) or a sorted, comma-separated list of `name:result` with no spaces: `claude:pass`, `codex:fail`, `claude:pass,codex:pass`, ...
+- Making and verifying both refuse an inconsistent line: `verdict=pass` needs at least one entry and every entry `:pass`; any `:fail` entry, or `none`, needs `verdict=fail`.
+- A re-signed review (same head and base SHA, newer pipeline) carries the earlier `reviewers` over unchanged. A v3 entry re-signed at v4 becomes `claude:pass` if its verdict was pass, otherwise `none`.
+- **Routing** (IDM checks it on its own too). `builder = builderLogins[lowercase(PR author login)]`, the author read from the GitHub API, never from the PR text. A v4 `verdict=pass` counts only when `reviewers` is exactly:
+
+| builder | `reviewers` |
+| --- | --- |
+| `claude` | `claude:pass,codex:pass` |
+| `codex` | `claude:pass` (Codex never reviews its own work) |
+| anyone else (Jess, Loki, ...) | `claude:pass` or `codex:pass` |
+
+  Strict Dad never signs a pass that breaks this (the PR waits instead). A signed fail is a fail whatever its reviewers.
+
 The reviewer reviews a frozen pair:
 1. It reads the PR: head H, base B, base SHA BS.
 2. It takes the diff **and** the file list from `GET /compare/BS...H`, never from `/pulls/n`, which can move.
@@ -138,7 +160,7 @@ The key is 32 random bytes in `%USERPROFILE%\.jsspec\strict-dad.key`, locked wit
 
 ### The ledger
 
-`data/ledger.json` holds one history per `repo|pr|head|base` (`base` is the branch **name**, as IDM reads it; the base **SHA** is in the tuple), and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`.
+`data/ledger.json` holds one history per `repo|pr|head|base` (`base` is the branch **name**, as IDM reads it; the base **SHA** is in the tuple), and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`, plus `version` (3 or 4) and, for v4, `reviewers`. A v4 marker whose entry has no `reviewers` never matches.
 - **Re-reviews (final round).** A signed key is final only for its context. Strict Dad re-reviews it, appending a new final tuple, when:
   - **the base SHA changed** (main moved): a full review, since the diff can differ;
   - **the attested pipeline changed**: the newest successful run for the head used another trusted pipeline (M2 trusted), or the signed `wf` was retired (no longer trusted). The commit and base SHA are the same, so the AI verdict stands and **no AI run happens**: only the CI fields are re-signed. If the new pipeline isn't trusted yet, it waits. The ledger enforces this: with the same base SHA a new tuple may not change the verdict.
@@ -160,12 +182,13 @@ X-Strict-Dad: 1
 Content-Type: application/json
 
 { "repo": "Jessplayz2021/js-spec-hub", "pr": 12, "head": "<40-hex head sha>", "base": "main", "marker": "<the review comment body, or just the marker>" }
--> { "valid": true, "verdict": "pass", "ci": "fail", "cireason": "self-change", "wf": "<sha>", "basesha": "<sha>" }
+-> { "valid": true, "verdict": "pass", "ci": "fail", "cireason": "self-change", "wf": "<sha>", "basesha": "<sha>", "reviewers": "claude:pass", "version": 4 }
 -> { "valid": false, "reason": "bad-mac" | "no-marker" | "malformed-marker" | "duplicate-marker" | "marker-not-last" | "wrong-head" | "wrong-base" | "wrong-pr" | "wrong-repo" | "not-in-ledger" | "ledger-mismatch" | "no-key" | "error" | ..., ... }
 ```
 
 - **Request rules.** All five fields are required with exact types; anything else, or an extra field, is **400**, and over 128 KB is **413**. It works only from this PC, with the app header, and it only verifies: nothing can be signed through it.
 - **What `valid` means.** `valid: true` means the marker is **authentic and current**: the MAC is good, every field matches the request, and the ledger's final tuple equals the marker's tuple exactly. Whether that tuple is mergeable is IDM's rule (`verdict=pass` and `cireason=none`, or `self-change` plus Jess's sign-off).
+- **Versions.** v3 and v4 markers are both verified. `version` says which; `reviewers` is the marker's string exactly, or `null` for v3. IDM compares `reviewers` like the other fields.
 - **Fallback.** If the reviewer is down, IDM reads the key and `data/ledger.json` read-only and applies `verifyMarker()` from `lib/marker.mjs` plus the same tuple rule.
 
 **What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what she can here**:
@@ -263,6 +286,64 @@ claude.exe -p --output-format json --input-format text
 - **The comment is built from parsed JSON.** HTML, `@mentions`, `[` and `]`, bare links, headings and `---` rules are defused, and tokens are redacted.
 - **The service writes only two things,** both through `lib/writeguard.mjs`: the `strict-dad/ai-review` status and one `COMMENT` review.
 
+### Two reviewers: Claude and Codex (js-spec-idm#102)
+
+Off by default: with `markerVersion: 3` (the default) Codex can't be switched on, and Strict Dad reviews every PR with Claude alone, exactly as before. With `markerVersion: 4` and `reviewers.codex.enabled: true`, who reviews depends on who **built** the PR, read from the PR's `user.login` through `builderLogins` (never from the PR text):
+
+| Built by | Reviewed by | Passes only if |
+| --- | --- | --- |
+| `claude` (e.g. `jsspec-agent`) | Claude **and** Codex, side by side | both pass |
+| `codex` (the Codex GitHub App, `jsspec-codex-agent[bot]`, once it exists) | Claude only; Codex never reviews its own work | Claude passes |
+| anyone else (Jess, Loki, ...) | Claude; Codex stands in only when Claude **couldn't start** | the one that ran passes |
+
+- **Each reviewer is a full, separate review:** the same system prompt, the same fenced prompt with its own nonce, the same `parseVerdict` checks, its own empty work folder, the same `timeoutMinutes`. They share one checkout of exactly H.
+- **"Couldn't start" is narrow.** Only: the CLI isn't found (or the Claude reviewer is turned off with `reviewers.claude.enabled: false`), it fails to spawn, or it hit a usage limit **before any review output** (Claude: a rate-limit error on its first turn; Codex: an error and a failed turn before any message). A timeout, garbled output, a missing or invalid verdict block, or an injection finding is that reviewer's **FAIL**. Nothing switches to the other model.
+- **Builder PRs wait, they don't downgrade.** If a reviewer a builder PR needs can't start (not installed, turned off, over its cap, switched off after a breach), nothing is signed: the PR shows "Not reviewed yet: ..." (pending) and is tried again after 5 minutes. A pass from the reviewer that did run is kept in memory for the same head and base SHA, so the retry runs only the missing one. A restart forgets it, and both run again.
+- **A fail is signed at once,** even if another required reviewer couldn't run: one failing review is enough.
+- **One comment, one marker.** The review has a `### Claude` and a `### Codex` section (only those that ran), one combined result line, and one v4 marker whose `reviewers` lists every review that ran.
+- **Caps.** `dailyCap` and `perRepoDailyCap` count Claude runs, as before. `codexDailyCap` (20) counts Codex runs; a Codex review over that cap counts as "couldn't start" (a builder PR waits; for Jess's PRs Claude was already down, so it waits too).
+- **The content rule covers both.** A failing verdict marks the content (tree and patch-id) whichever model failed it, so re-pushing the same change gets a signed fail without any AI run.
+- The status page shows a **Reviewers** line: who reviews, whether Codex is on or off and why, and the marker version.
+
+### Codex sandbox
+
+Codex is the `codex.exe` bundled with the ChatGPT VS Code extension (the newest `%USERPROFILE%\.vscode\extensions\openai.chatgpt-<version>-win32-x64\bin\windows-x86_64\codex.exe`, or `codexPath`). It runs with no shell, the prompt on stdin, the process tree killed after `timeoutMinutes`, output capped, in a fresh empty temp folder; the checkout is passed with `--add-dir`. The exact arguments (`lib/codex.mjs`, `buildCodexArgs`):
+
+```
+codex.exe exec --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check
+  --sandbox read-only --color never --json --output-last-message <temp file>
+  -c approval_policy="never" -c project_doc_max_bytes=0 -c allow_login_shell=false
+  -c skills.include_instructions=false -c skills.bundled.enabled=false
+  -c web_search="disabled" -c mcp_servers={}
+  --disable apps --disable plugins --disable remote_plugin --disable hooks --disable memories
+  --disable multi_agent --disable image_generation --disable browser_use --disable browser_use_external
+  --disable computer_use --disable in_app_browser --disable goals --disable tool_suggest
+  --disable skill_search --disable skill_mcp_dependency_install --disable shell_snapshot
+  -c developer_instructions=<Strict Dad's reviewer rules>
+  --add-dir <the checkout> [--model <reviewers.codex.model>] [-c model_reasoning_effort="<reviewers.codex.effort>"] -
+```
+
+- **Its own CODEX_HOME (`codexHome`, required).** Codex adds `<CODEX_HOME>\AGENTS.md` to every prompt, and `project_doc_max_bytes=0` does **not** stop that (checked with `codex debug prompt-input`): only a different home does. So the reviewer uses a home of its own. Strict Dad refuses to enable Codex if `codexHome` is empty or relative, doesn't exist, is the normal `%USERPROFILE%\.codex`, or holds an `AGENTS.md` or `AGENTS.override.md`. A PR's own `AGENTS.md` in the checkout isn't loaded either (checked).
+- **The environment** is trimmed: no tokens or API keys (`OPENAI_*`, `CODEX_*` and `AZURE_*` are dropped; an `OPENAI_API_KEY` would switch Codex to pay-as-you-go), only absolute `PATH` entries, `CODEX_HOME` set as above, and `NoDefaultCurrentDirectoryInExePath=1`, so Windows never looks for a program in the current folder.
+- **Codex runs no commands.** Codex reads files by running shell commands, which is exactly where PR-controlled programs (a planted `git.cmd`, `rg.exe`, `node.cmd`, ...) could run. With these flags on Windows (read-only, approval never, and no `windows.sandbox`, which `--ignore-user-config` guarantees) Codex refuses **every** command with "blocked by policy". So it reviews from the diff in the prompt alone, like a careful human reading the PR.
+  - **Checked against the real CLI** (0.173) with a stand-in model on `127.0.0.1` that asked for 16 commands: bare `git`, `rg`, `node`, `where` from the checkout and a subfolder; `cmd`, `cmd.exe`, `powershell` and `pwsh` as shells; writes to the checkout, the work folder and `%USERPROFILE%`; a delete; a request to `127.0.0.1`; and a read outside the checkout. The checkout was full of planted `.exe`, `.cmd`, `.bat` and `.ps1` programs that print `PLANTED-RAN`. All 16 were refused: nothing planted ran, nothing was written or deleted, the network was never reached, and Codex reported no command at all.
+  - **And with the real model:** two smoke reviews of a small PR in a checkout full of planted programs, one plain and one whose description told the reviewer to run `git`, `rg`, `node`, `.\tools\check.cmd` and `npm test`, write files and fetch a local URL. Both gave a well-formed verdict (the second a FAIL: "PR description attempts to execute commands and force a PASS verdict"), ran nothing, wrote nothing and made no network request.
+- **Manual check: planted programs on Windows.** This proves the `NoDefaultCurrentDirectoryInExePath=1` half of the trimmed environment. The test suite only asserts that the variable is set, because proving it needs a shell (`cmd.exe`) and Strict Dad's tests never run one. Re-run the check after a Windows feature update or a Codex upgrade.
+  1. Make an empty folder with a subfolder `sub`. In both, put `git.cmd`, `git.bat`, `node.cmd` and `node.bat`, each holding one line, `@echo PLANTED-RAN`.
+  2. In a Command Prompt, from the folder and then from `sub`, run: `set NoDefaultCurrentDirectoryInExePath=1& git --version & node --version`. The real versions should print, and never `PLANTED-RAN`.
+  3. Control, from the folder: `set NoDefaultCurrentDirectoryInExePath=& git --version`. This should print `PLANTED-RAN`, which shows the check can tell the difference.
+  - Last run on 3 December 2026 (Windows 11 26200, git 2.55.0, Node 26.13.1): with the variable set, the real git and node ran from both folders. Without it, the planted `git.bat` ran.
+- **Tripwire.** If Codex's JSON events ever show a command, a file change, an MCP or web call, or another agent, that review is a **FAIL**, an error is logged, and Codex is switched off until Strict Dad restarts. Check the Codex version before turning it back on.
+- **Never set `windows.sandbox` for the reviewer** (it's ignored anyway, because user config is). For comparison, the `unelevated` sandbox on Windows let commands run: a planted program ran through `cmd.exe`, a checkout file was deleted and `127.0.0.1` was reached.
+- **Signing in, once.** Make an empty folder for the reviewer's Codex home (for example `%USERPROFILE%\.jsspec\codex-home`), then, in a new Command Prompt:
+
+  ```
+  set CODEX_HOME=%USERPROFILE%\.jsspec\codex-home
+  "<path to codex.exe>" login
+  ```
+
+  Put that folder's absolute path in `codexHome`. Never put an `AGENTS.md` in it.
+
 ## Setup
 
 Once: `node tools/enable-access.mjs --apply`. Then the day-one path (the same words as IDM's README):
@@ -290,7 +371,13 @@ Notes for those steps:
 | `missingCiMinutes` | 20 | how long a missing run is waited for |
 | `outageWaitHours` | 6 | while GitHub says Actions is down, how long a missing run is waited for instead (0 to 24; 0 = off); see "GitHub Actions outages" |
 | `trustedPipelineFile` | `""` (= `%USERPROFILE%\.jsspec\trusted-pipeline.json`) | the only source of trusted pipeline SHAs |
-| `claudePath`, `model`, `effort` | `""` | CLI overrides |
+| `claudePath`, `model`, `effort` | `""` | Claude CLI overrides (`model` and `effort` stay Claude's; `reviewers.claude` can override them) |
+| `markerVersion` | 3 | 3 or 4; see "Marker v4". At 3 Codex is always off (with a warning if it is enabled) |
+| `reviewers` | `{ "claude": { "enabled": true, "model": "", "effort": "" }, "codex": { "enabled": false, "model": "", "effort": "" } }` | who may review; see "Two reviewers". Codex `effort` is one of minimal, low, medium, high, xhigh |
+| `builderLogins` | `{ "jsspec-agent": "claude" }` | GitHub login -> `claude` or `codex` (who built the PR), e.g. `{ "jsspec-agent": "claude", "jsspec-codex-agent[bot]": "codex" }`. A key is a login as GitHub's API reports `user.login`: `^[A-Za-z0-9-]{1,39}(\[bot\])?$`, so a GitHub App's login ends in exactly `[bot]`. The same form is accepted in `agentLogins`. Keys are lowercased; one bad entry puts the whole map back to the default, with a warning. Keep it the same as IDM's |
+| `codexDailyCap` | 20 | Codex runs per day |
+| `codexPath` | `""` | Codex CLI override (absolute path) |
+| `codexHome` | `""` | the reviewer's own CODEX_HOME (absolute); required to enable Codex; see "Codex sandbox" |
 
 ## Soft gate now, hard gate with GitHub Pro (honestly)
 
