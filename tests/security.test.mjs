@@ -453,6 +453,26 @@ test('V4-4: more speed bumps (Reflect, computed global/process access, atob name
   for (const [src, rule] of cases) assert.ok(scanJs(src).some((f) => f.rule === rule && f.severity === 'fail'), `${src} -> ${rule}`);
 });
 
+test('a script or worker type of "module" is not a module load; every real load of node:module still fails', () => {
+  const fails = (src) => scanJs(src).some((f) => f.rule === 'child-process' && f.severity === 'fail');
+  for (const src of [
+    'const tag = `<script type="module" src="/site.js"></script>`;',
+    "const tag = \"<script type='module' src='/a.js'></script>\";",
+    "new Worker(url, { type: 'module' });",
+    'const pkg = { "type": "module" };',
+    'const tag = `<script type = "module">`;',
+  ]) assert.equal(fails(src), false, src);
+  for (const src of [
+    "import 'module';",
+    "import { register } from 'node:module';",
+    "const { createRequire: c } = require('module');",
+    "const m = await import('node:module');",
+    "const name = 'module';",
+    "const t = { kind: 'module' };",
+    "const typeName = 'module';",
+  ]) assert.equal(fails(src), true, src);
+});
+
 test('V4-4: test files may talk to 127.0.0.1/localhost only', () => {
   // Built from parts, so this test file doesn't itself contain what the test-network rule hunts for.
   const F = ['fet', 'ch'].join('');
