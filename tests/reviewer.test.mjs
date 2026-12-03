@@ -146,7 +146,7 @@ const codexVerdict = (verdict) => async ({ prompt }) => {
 /** The fake checkout folder: an absolute path on every OS (a C:/ path is not absolute on Linux). */
 const FAKE_CHECKOUT = path.join(os.tmpdir(), 'strict-dad-fake-checkout');
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null, githubStatus = undefined, codexRun = null, findCodex = () => ({ path: 'C:/fake/codex.exe', version: '9.9.9' }) } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null, githubStatus = undefined, codexRun = null, findCodex = () => ({ path: 'C:/fake/codex.exe', version: '9.9.9' }), emptyWorkDir = undefined } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const codexRuns = [];
@@ -156,7 +156,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}), ...(githubStatus ? { githubStatus } : {}),
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}), ...(githubStatus ? { githubStatus } : {}), ...(emptyWorkDir ? { emptyWorkDir } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       findCodex,
       runCodex: async (opts) => { codexRuns.push(opts); return (codexRun ?? codexVerdict(PASS))(opts); },
@@ -1009,13 +1009,6 @@ function heldRuns(answer = PASS) {
     run: (o) => new Promise((resolve) => { held.push({ prompt: o.prompt, go: () => resolve(verdictRun(answer)(o)) }); }),
     held: () => held.length,
     releaseOne: () => held.shift()?.go(),
-    /** Finish the held run for one head SHA. Parallel reviews reach the CLI in no fixed order (each
-     *  first makes its own temp work folder), so a test that needs a particular PR to finish says which. */
-    releaseFor: (sha) => {
-      const i = held.findIndex((x) => x.prompt.includes(sha));
-      assert.ok(i >= 0, `no held run for ${sha}`);
-      held.splice(i, 1)[0].go();
-    },
     releaseAll: () => { while (held.length) held.shift().go(); },
   };
 }
@@ -1238,7 +1231,12 @@ test('#83 Review next: moves one queued PR to the front, order only (running rev
   const ledger = new Ledger(path.join(dir, 'ledger.json'));
   const h = heldRuns();
   const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3, 4]) } });
-  const ctx = setup(t, { w, ledger, run: h.run, config: { concurrency: 2 } });
+  // The real git patch-id and temp folder take a variable time, so two reviews running side by side
+  // could reach their checkout and the CLI in either order. In-memory stand-ins keep this test's
+  // order exact.
+  const patchId = async (text) => crypto.createHash('sha1').update(text).digest('hex');
+  const emptyWorkDir = async () => ({ dir: FAKE_CHECKOUT, cleanup: async () => {} });
+  const ctx = setup(t, { w, ledger, run: h.run, config: { concurrency: 2 }, patchId, emptyWorkDir });
   await ctx.reviewer.poll();
   await until(() => h.held() === 2, 'two CLI runs');
   assert.deepEqual(numbers(ctx.reviewer.snapshot().queue), [3, 4]);
@@ -1264,20 +1262,15 @@ test('#83 Review next: moves one queued PR to the front, order only (running rev
   assert.equal(audit[0].from, 2);
   assert.equal(audit[0].to, 1);
 
-  // When a place frees up (#1 finishes), #4 goes before #3.
-  h.releaseFor(SHA('1'));
+  // When a place frees up, #4 goes before #3.
+  h.releaseOne();
   await until(() => h.held() === 2, '#4 starting');
   assert.deepEqual(numbers(ctx.reviewer.snapshot().runningAll), [2, 4]);
   h.releaseAll();
   await until(() => h.held() === 1, '#3 last');
   h.releaseAll();
   await settle(ctx.reviewer);
-  // #1 and #2 run side by side: each computes a real git patch-id and makes a temp folder before its
-  // checkout, so those two check out in either order (their launch order is runningAll, above).
-  // What Review next changed is strict: #4 checks out before #3.
-  const order = ctx.checkouts.map((c) => c.sha);
-  assert.deepEqual(order.slice(0, 2).sort(), [SHA('1'), SHA('2')], '#1 and #2 first, side by side');
-  assert.deepEqual(order.slice(2), [SHA('4'), SHA('3')], '#4 before #3, and nothing else');
+  assert.deepEqual(ctx.checkouts.map((c) => c.sha), [SHA('1'), SHA('2'), SHA('4'), SHA('3')]);
   assert.equal(ctx.runs.length, 4, 'every review still ran in full');
 });
 
@@ -1718,4 +1711,40 @@ test('#102 agentLogins accept the same [bot] form, and only that form', () => {
   assert.deepEqual([...c.agentLogins], ['jsspec-agent', 'JSSPEC-Codex-Agent[bot]']);
   assert.equal(isAgentPr(pr({ user: 'jsspec-codex-agent[bot]' }), c), true, 'compared lowercased with the API login');
   assert.equal(isAgentPr(pr({ user: 'jsspec-codex-agent' }), c), false, 'without [bot] it is another login');
+});
+
+test('#102 a v3 pass re-signed at v4: kept when it meets the routing rule, reviewed afresh when it doesn\'t (never waits forever)', async (t) => {
+  const M2 = SHA('2');
+  const onM2 = run(SHA('a'), { id: 4242, created_at: '2026-12-01T11:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: M2 }] });
+  // Built by Claude: a v3 pass was Claude's alone, which a Claude-built PR can't pass on at v4.
+  const ledger = new Ledger(null);
+  const v3 = setup(t, { w: byAgent(), ledger });
+  await once(v3);
+  assert.equal(ledger.final(K()).version, 3);
+  const w2 = world({ repos: { 'js-spec-hub': [pr({ user: 'jsspec-agent' })] }, runs: { [SHA('a')]: [run(SHA('a')), onM2] } });
+  const ctx = setup(t, { w: w2, ledger, config: V4, trustedShas: () => new Set([WF, M2]) });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1, 'Claude reviews again');
+  assert.equal(ctx.codexRuns.length, 1, 'and Codex reviews for the first time');
+  const v = signed(ctx);
+  assert.equal(v.ok, true, v.reason);
+  assert.equal(v.version, 4);
+  assert.equal(v.wf, M2);
+  assert.equal(v.reviewers, 'claude:pass,codex:pass');
+  assert.doesNotMatch(lastReview(w2), /re-signed for a newer pipeline run/);
+  assert.equal(ctx.w.written.statuses.at(-1).body.state, 'success');
+  assert.equal(ledger.history(K()).length, 2);
+  // Built by Jess: Claude alone is enough, so the earlier verdict stands and no AI runs.
+  const ledgerJ = new Ledger(null);
+  await once(setup(t, { w: world(), ledger: ledgerJ }));
+  const wJ = world({ runs: { [SHA('a')]: [run(SHA('a')), onM2] } });
+  const j = setup(t, { w: wJ, ledger: ledgerJ, config: V4, trustedShas: () => new Set([WF, M2]) });
+  await once(j);
+  assert.equal(j.runs.length, 0);
+  assert.equal(j.codexRuns.length, 0);
+  const vj = signed(j);
+  assert.equal(vj.ok, true, vj.reason);
+  assert.equal(vj.version, 4);
+  assert.equal(vj.reviewers, 'claude:pass');
+  assert.match(lastReview(wJ), /re-signed for a newer pipeline run/);
 });
