@@ -293,7 +293,7 @@ Off by default: with `markerVersion: 3` (the default) Codex can't be switched on
 | Built by | Reviewed by | Passes only if |
 | --- | --- | --- |
 | `claude` (e.g. `jsspec-agent`) | Claude **and** Codex, side by side | both pass |
-| `codex` (e.g. `jsspec-codex`, once it exists) | Claude only; Codex never reviews its own work | Claude passes |
+| `codex` (the Codex GitHub App, `jsspec-codex-agent[bot]`, once it exists) | Claude only; Codex never reviews its own work | Claude passes |
 | anyone else (Jess, Loki, ...) | Claude; Codex stands in only when Claude **couldn't start** | the one that ran passes |
 
 - **Each reviewer is a full, separate review:** the same system prompt, the same fenced prompt with its own nonce, the same `parseVerdict` checks, its own empty work folder, the same `timeoutMinutes`. They share one checkout of exactly H.
@@ -369,7 +369,7 @@ Notes for those steps:
 | `claudePath`, `model`, `effort` | `""` | Claude CLI overrides (`model` and `effort` stay Claude's; `reviewers.claude` can override them) |
 | `markerVersion` | 3 | 3 or 4; see "Marker v4". At 3 Codex is always off (with a warning if it is enabled) |
 | `reviewers` | `{ "claude": { "enabled": true, "model": "", "effort": "" }, "codex": { "enabled": false, "model": "", "effort": "" } }` | who may review; see "Two reviewers". Codex `effort` is one of minimal, low, medium, high, xhigh |
-| `builderLogins` | `{ "jsspec-agent": "claude" }` | GitHub login -> `claude` or `codex` (who built the PR). Keys are lowercased; one bad entry puts the whole map back to the default, with a warning. Keep it the same as IDM's |
+| `builderLogins` | `{ "jsspec-agent": "claude" }` | GitHub login -> `claude` or `codex` (who built the PR), e.g. `{ "jsspec-agent": "claude", "jsspec-codex-agent[bot]": "codex" }`. A key is a login as GitHub's API reports `user.login`: `^[A-Za-z0-9-]{1,39}(\[bot\])?$`, so a GitHub App's login ends in exactly `[bot]`. The same form is accepted in `agentLogins`. Keys are lowercased; one bad entry puts the whole map back to the default, with a warning. Keep it the same as IDM's |
 | `codexDailyCap` | 20 | Codex runs per day |
 | `codexPath` | `""` | Codex CLI override (absolute path) |
 | `codexHome` | `""` | the reviewer's own CODEX_HOME (absolute); required to enable Codex; see "Codex sandbox" |

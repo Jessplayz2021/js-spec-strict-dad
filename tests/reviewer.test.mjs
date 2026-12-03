@@ -13,7 +13,7 @@ import { normalizeConfig, MAX_CONCURRENCY } from '../lib/config.mjs';
 import { StateStore } from '../lib/state.mjs';
 import { Ledger, ledgerKey, contentKey, sameTuple } from '../lib/ledger.mjs';
 import { BEGIN, END } from '../lib/verdict.mjs';
-import { verifyMarker } from '../lib/marker.mjs';
+import { verifyMarker, builderOf } from '../lib/marker.mjs';
 import { WRITE_PATHS } from '../lib/writeguard.mjs';
 import { makeLogger } from '../lib/token.mjs';
 import { fakeFetch, FAKE_TOKEN, tmpDir } from './helpers.mjs';
@@ -1682,4 +1682,35 @@ test('#102 config: markerVersion 3 forces Codex off (warning); builderLogins is 
   assert.equal(normalizeConfig({ reviewers: { codex: { effort: 'xhigh', model: 'gpt-x' } } }).reviewers.codex.effort, 'xhigh');
   assert.equal(normalizeConfig({ codexDailyCap: -1 }).codexDailyCap, 20);
   assert.equal(normalizeConfig({ codexHome: 'relative/home' }).codexHome, '');
+});
+
+test('#102 a GitHub App builder: jsspec-codex-agent[bot] maps to codex, so only Claude reviews; the [bot] form is exact', async (t) => {
+  const APP = { ...V4, builderLogins: { 'jsspec-agent': 'claude', 'JSSPEC-Codex-Agent[bot]': 'codex' } };
+  assert.deepEqual(normalizeConfig(APP).builderLogins, { 'jsspec-agent': 'claude', 'jsspec-codex-agent[bot]': 'codex' }, 'keys lowercased, [bot] kept');
+  assert.deepEqual([...normalizeConfig(APP).warnings], []);
+  // Matched against the API's user.login (a bot's type is "Bot"), lowercased.
+  const w = world({ repos: { 'js-spec-hub': [pr({ user: 'jsspec-codex-agent[bot]', type: 'Bot' })] } });
+  const ctx = setup(t, { w, config: APP });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  assert.equal(ctx.codexRuns.length, 0, 'Codex never reviews its own work');
+  assert.equal(signed(ctx).reviewers, 'claude:pass');
+  assert.equal(signed(ctx).verdict, 'pass');
+  // Without [bot] it is another login: the App's PR is not mistaken for it, and vice versa.
+  const plain = normalizeConfig({ builderLogins: { 'jsspec-codex-agent': 'codex' } }).builderLogins;
+  assert.equal(builderOf('jsspec-codex-agent[bot]', plain), undefined);
+  assert.equal(builderOf('JSSPEC-CODEX-AGENT[BOT]', normalizeConfig(APP).builderLogins), 'codex');
+  // Bad forms put the whole map back to the default, with a warning.
+  for (const k of ['jsspec-codex-agent[Bot', 'jsspec-codex-agent(bot)', 'jsspec-codex-agent[bot]x', 'jsspec-codex-agent[bot][bot]', '[bot]', 'jsspec[bot]-agent', 'jsspec-codex-agent [bot]', `${'a'.repeat(40)}[bot]`]) {
+    const c = normalizeConfig({ builderLogins: { 'jsspec-agent': 'claude', [k]: 'codex' } });
+    assert.deepEqual(c.builderLogins, { 'jsspec-agent': 'claude' }, k);
+    assert.match(c.warnings.join(' '), /builderLogins/, k);
+  }
+});
+
+test('#102 agentLogins accept the same [bot] form, and only that form', () => {
+  const c = normalizeConfig({ agentLogins: ['jsspec-agent', 'JSSPEC-Codex-Agent[bot]', 'x[bot]y', '[bot]', 'a[b]c', 'bad login', `${'a'.repeat(40)}`] });
+  assert.deepEqual([...c.agentLogins], ['jsspec-agent', 'JSSPEC-Codex-Agent[bot]']);
+  assert.equal(isAgentPr(pr({ user: 'jsspec-codex-agent[bot]' }), c), true, 'compared lowercased with the API login');
+  assert.equal(isAgentPr(pr({ user: 'jsspec-codex-agent' }), c), false, 'without [bot] it is another login');
 });
