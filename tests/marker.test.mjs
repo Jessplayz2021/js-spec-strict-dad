@@ -325,7 +325,7 @@ test('marker v4: the reviewers field rules (format, order, consistency with the 
   const bad = [['codex:pass,claude:pass', 'bad-reviewers'], ['claude:pass,claude:pass', 'bad-reviewers'], ['claude:pass, codex:pass', 'bad-reviewers'], ['gpt:pass', 'bad-reviewers'], ['Claude:pass', 'bad-reviewers'], ['', 'bad-reviewers'], [undefined, 'bad-reviewers'], ['none', 'pass-without-all-reviewers-passing'], ['claude:pass,codex:fail', 'pass-without-all-reviewers-passing']];
   for (const [r, reason] of bad) assert.throws(() => ok(r), new RegExp(reason), String(r));
   assert.throws(() => makeMarker({ key, ...fields, version: 3, reviewers: 'claude:pass' }), /reviewers-in-v3/);
-  assert.throws(() => makeMarker({ key, ...fields, version: 5 }), /bad-version/);
+  assert.throws(() => makeMarker({ key, ...fields, version: 6 }), /bad-version/);
   // verify checks the same rules on a marker signed with the right key (a forged-but-signed bad tuple).
   const forge = (r, verdict) => {
     const f = { ...fields, repo: 'jessplayz2021/js-spec-hub', verdict, version: 4, reviewers: r };

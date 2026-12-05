@@ -10,7 +10,7 @@ Every JS Spec pull request goes through three things:
 | `strict-dad/security` | GitHub Actions | cheap, strict pattern checks on what the PR changes |
 | `strict-dad/ai-review` | the local reviewer on Jess's PC | verifies the two above **from the workflow runs themselves**, runs an independent read-only Claude Code review (and, once switched on, a read-only Codex review; see "Two reviewers"), and signs the whole result |
 
-**Statuses are hints for people, not proof.** Any workflow can post a status as `github-actions[bot]`, and Loki (ChatGPT's GitHub connector) acts as Jess's own account. So the reviewer is the single signer of a complete verdict: every review comment ends with a **marker v3** (or **v4**, once `markerVersion` is 4) signed by a key that only exists on Jess's PC. IDM merges only on a valid signed marker, and re-checks the workflow runs itself as well.
+**Statuses are hints for people, not proof.** Any workflow can post a status as `github-actions[bot]`, and Loki (ChatGPT's GitHub connector) acts as Jess's own account. So the reviewer is the single signer of a complete verdict: every review comment ends with a **marker v3** (or **v4** or **v5**, once `markerVersion` is 4 or 5) signed by a key that only exists on Jess's PC. IDM merges only on a valid signed marker, and re-checks the workflow runs itself as well.
 
 Plain Node, zero dependencies, ES modules, `node:test`. Part of **JS Spec**, the family of small local apps by [Jessplayz2021](https://github.com/Jessplayz2021).
 
@@ -159,9 +159,37 @@ The reviewer reviews a frozen pair:
 
 The key is 32 random bytes in `%USERPROFILE%\.jsspec\strict-dad.key`, locked with `icacls`, never logged or sent. The model can't forge a marker: its text is HTML-escaped, and a comment with two markers is rejected.
 
+### Marker v5 (js-spec-idm#134): signed finding counts
+
+v5 is v4 plus two signed fields before `mac`:
+
+- **`counts`**: for each reviewer, how many **critical** and **high** findings it had, and how many of those high findings it tagged as "Jess decides".
+- **`forced`**: `1` when Strict Dad failed the PR itself because it found planted verdict markers.
+
+Why: IDM's AI sign-off (js-spec-idm#132) must decide "no critical finding" from signed data. Strict Dad's ledger text isn't signed, and any program on the PC could edit it. The exact format, the MAC message, the rules and examples are in **[docs/marker-v5.md](docs/marker-v5.md)**. In short:
+
+```
+<!-- strict-dad:v5 ... reviewers=claude:fail,codex:pass counts=claude:c0h1j1,codex:c0h0j0 forced=0 mac=<64 hex> -->
+mac = lowercase hex HMAC-SHA256(key, "v5|repo|pr|head|base|basesha|verdict|ci|cireason|wf|reviewers|counts|forced")
+```
+
+- **Where the counts come from.** They are counted from each reviewer's parsed verdict block, never from the PR's text, the model's summary or the ledger. A reviewer with no readable verdict is `noverdict`, and no AI review at all is `counts=none`.
+- **The "Jess decides" tag.** It is an optional `"needs_jess": true` on a high finding, asked for only at v5. It never changes a severity or a verdict: a fail stays a fail.
+- **The switch.** `markerVersion: 5` writes v5 and does everything 4 does. **It is off by default** (`markerVersion` is 3). At 4, Strict Dad writes v4 exactly as before. The switch only changes which marker is **written**: `/api/verify` and the ledger always accept v3, v4 and v5.
+- **Re-signing.** A v5 review is re-signed as v5 with the same counts. It is **never re-signed as v4 or v3**: with `markerVersion` set back, the re-sign waits until it is 5 again, and the ledger refuses it too. A v4 review stays v4 under `markerVersion: 5`.
+- **A forced fail says so.** Strict Dad's own checks can force a fail when the PR plants verdict markers. At every marker version, the status of such a fail then starts with "Failed: Strict Dad's own checks", so it never reads like a plain "Failed: 1 high".
+
+**The order to switch it on (important).** IDM on main today doesn't know v5. It reads a v5 marker as malformed and refuses to merge any PR that has one, even a marker for an older push. That is safe but blocks everything. So:
+
+1. Update IDM to the version that accepts v5, and restart IDM.
+2. Merge this change to Strict Dad, and restart Strict Dad (it still writes v3 or v4, as configured).
+3. Only then set `"markerVersion": 5` in `config.json`, and restart Strict Dad again.
+
+To go back, set `markerVersion` to 4 and restart. New reviews are then signed v4 again. Reviews already signed v5 wait for a re-sign until it is 5 again, and IDM still needs to read the v5 comments already posted.
+
 ### The ledger
 
-`data/ledger.json` holds one history per `repo|pr|head|base` (`base` is the branch **name**, as IDM reads it; the base **SHA** is in the tuple), and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`, plus `version` (3 or 4) and, for v4, `reviewers`. A v4 marker whose entry has no `reviewers` never matches.
+`data/ledger.json` holds one history per `repo|pr|head|base` (`base` is the branch **name**, as IDM reads it; the base **SHA** is in the tuple), and its final entry is the **whole signed tuple** `{ verdict, ci, cireason, wf, basesha }`, plus `version` (3, 4 or 5), for v4 and v5 `reviewers`, and for v5 `counts` and `forced`. A v4 marker whose entry has no `reviewers` never matches, nor does a v5 marker whose entry lacks its counts.
 - **Re-reviews (final round).** A signed key is final only for its context. Strict Dad re-reviews it, appending a new final tuple, when:
   - **the base SHA changed** (main moved): a full review, since the diff can differ;
   - **the attested pipeline changed**: the newest successful run for the head used another trusted pipeline (M2 trusted), or the signed `wf` was retired (no longer trusted). The commit and base SHA are the same, so the AI verdict stands and **no AI run happens**: only the CI fields are re-signed. If the new pipeline isn't trusted yet, it waits. The ledger enforces this: with the same base SHA a new tuple may not change the verdict.
@@ -189,7 +217,7 @@ Content-Type: application/json
 
 - **Request rules.** All five fields are required with exact types; anything else, or an extra field, is **400**, and over 128 KB is **413**. It works only from this PC, with the app header, and it only verifies: nothing can be signed through it.
 - **What `valid` means.** `valid: true` means the marker is **authentic and current**: the MAC is good, every field matches the request, and the ledger's final tuple equals the marker's tuple exactly. Whether that tuple is mergeable is IDM's rule (`verdict=pass` and `cireason=none`, or `self-change` plus Jess's sign-off).
-- **Versions.** v3 and v4 markers are both verified. `version` says which; `reviewers` is the marker's string exactly, or `null` for v3. IDM compares `reviewers` like the other fields.
+- **Versions.** v3, v4 and v5 markers are all verified, whatever `markerVersion` is. `version` says which; `reviewers` is the marker's string exactly, or `null` for v3. IDM compares `reviewers` like the other fields. A v5 answer also has `counts` (the marker's string exactly), `forced` (0 or 1) and `perReviewer` (the counts read, e.g. `{ "claude": { "critical": 0, "high": 1, "needsjess": 1 } }`, `null` for a reviewer with no readable verdict). IDM reads the counts from here, never from the ledger's `desc`. v3 and v4 answers are unchanged.
 - **Fallback.** If the reviewer is down, IDM reads the key and `data/ledger.json` read-only and applies `verifyMarker()` from `lib/marker.mjs` plus the same tuple rule.
 
 **What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what she can here**:
@@ -289,7 +317,7 @@ claude.exe -p --output-format json --input-format text
 
 ### Two reviewers: Claude and Codex (js-spec-idm#102)
 
-Off by default: with `markerVersion: 3` (the default) Codex can't be switched on, and Strict Dad reviews every PR with Claude alone, exactly as before. With `markerVersion: 4` and `reviewers.codex.enabled: true`, who reviews depends on who **built** the PR, read from the PR's `user.login` through `builderLogins` (never from the PR text):
+Off by default: with `markerVersion: 3` (the default) Codex can't be switched on, and Strict Dad reviews every PR with Claude alone, exactly as before. With `markerVersion: 4` (or 5) and `reviewers.codex.enabled: true`, who reviews depends on who **built** the PR, read from the PR's `user.login` through `builderLogins` (never from the PR text):
 
 | Built by | Reviewed by | Passes only if |
 | --- | --- | --- |
@@ -374,7 +402,7 @@ Notes for those steps:
 | `outageWaitHours` | 6 | while GitHub says Actions is down, how long a missing run is waited for instead (0 to 24; 0 = off); see "GitHub Actions outages" |
 | `trustedPipelineFile` | `""` (= `%USERPROFILE%\.jsspec\trusted-pipeline.json`) | the only source of trusted pipeline SHAs |
 | `claudePath`, `model`, `effort` | `""` | Claude CLI overrides (`model` and `effort` stay Claude's; `reviewers.claude` can override them) |
-| `markerVersion` | 3 | 3 or 4; see "Marker v4". At 3 Codex is always off (with a warning if it is enabled) |
+| `markerVersion` | 3 | 3, 4 or 5; see "Marker v4" and "Marker v5". At 3 Codex is always off (with a warning if it is enabled). 5 is 4 plus signed counts: turn it on **only after IDM accepts v5** |
 | `reviewers` | `{ "claude": { "enabled": true, "model": "", "effort": "" }, "codex": { "enabled": false, "model": "", "effort": "" } }` | who may review; see "Two reviewers". Codex `effort` is one of minimal, low, medium, high, xhigh |
 | `builderLogins` | `{ "jsspec-agent": "claude" }` | GitHub login -> `claude` or `codex` (who built the PR), e.g. `{ "jsspec-agent": "claude", "jsspec-codex-agent[bot]": "codex" }`. A key is a login as GitHub's API reports `user.login`: `^[A-Za-z0-9-]{1,39}(\[bot\])?$`, so a GitHub App's login ends in exactly `[bot]`. The same form is accepted in `agentLogins`. Keys are lowercased; one bad entry puts the whole map back to the default, with a warning. Keep it the same as IDM's |
 | `codexDailyCap` | 20 | Codex runs per day |
