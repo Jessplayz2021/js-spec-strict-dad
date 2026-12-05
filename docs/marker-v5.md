@@ -71,7 +71,7 @@ A whole `counts` value is at most 200 characters.
 6. A reviewer whose R entry is `:pass` has `c0h0j0`, because a pass with a critical or high finding is impossible.
 7. `forced=1` needs `verdict=fail`.
 
-What `forced=1` means: Strict Dad's own injection check found planted verdict markers in the PR's diff, title or body (`markerInjection()` in `lib/verdict.mjs`), and the signed verdict is fail. Every AI reviewer's result is then forced to fail, whatever it said. A v5 re-sign carries the earlier value over (section 4).
+What `forced=1` means: Strict Dad's own injection check found planted verdict markers in the PR's diff, title or body (`markerInjection()` in `lib/verdict.mjs`), and the signed verdict is fail. Every AI reviewer that ran is then forced to fail, whatever it said (a pass cached from an earlier run on the same head and base can still show as `:pass`; the signed verdict is fail either way). A v5 re-sign carries the earlier value over (section 4).
 
 ## 2. The MAC
 
@@ -146,6 +146,7 @@ An AI sign-off on a signed fail is safe to offer only when **all** of these hold
 - `forced` is 0.
 - `ci` is `pass`, or `cireason` is `self-change` (a CI failure isn't the AI's call).
 - `reviewers` is not `none`, and there is no `noverdict`.
+- `reviewers` names **every reviewer the routing rule requires** for this PR's builder, checked exactly as IDM checks a pass (a `:fail` entry counts as present): built by Claude, both `claude:` and `codex:`; built by Codex, `claude:`; anyone else, `claude:` or `codex:`. Strict Dad signs a fail as soon as one reviewer fails, even if another required reviewer couldn't start (a usage limit, the Codex daily cap, a spawn error). Without this rule a Claude-built PR that Codex never saw could be offered a sign-off.
 - For every reviewer whose `reviewers` entry is `:fail`:
   - `critical` is 0;
   - `high` is at least 1;
@@ -153,6 +154,8 @@ An AI sign-off on a signed fail is safe to offer only when **all** of these hold
 
   A failing reviewer with no high finding failed for another reason: it said FAIL with only minor findings, or listed more than 40 findings. Leave that to a new push.
 - Every other marker for this head is valid, as for a pass.
+
+`needsjess` is the model's judgement, so a PR that steers the model could influence it. It never changes a severity, the state or the verdict; it only decides whether IDM *offers* the sign-off. So the offer must be safe on its own: only Jess can click it, on the PC, and IDM shows them every finding before they do.
 
 ## 7. Examples
 
