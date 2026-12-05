@@ -138,7 +138,8 @@ mac = lowercase hex HMAC-SHA256(key, "v4|repo|pr|head|base|basesha|verdict|ci|ci
 
 - `R` is `none` (no AI review ran: CI failed, an inspection failed, or the content had already failed) or a sorted, comma-separated list of `name:result` with no spaces: `claude:pass`, `codex:fail`, `claude:pass,codex:pass`, ...
 - Making and verifying both refuse an inconsistent line: `verdict=pass` needs at least one entry and every entry `:pass`; any `:fail` entry, or `none`, needs `verdict=fail`.
-- A re-signed review (same head and base SHA, newer pipeline) carries the earlier `reviewers` over unchanged. A v3 entry re-signed at v4 becomes `claude:pass` if its verdict was pass, otherwise `none`.
+- A re-signed review (same head and base SHA, newer pipeline) keeps the marker version it was signed at. A v4 entry is re-signed as v4 and carries the earlier `reviewers` over unchanged. A v3 entry (from before v4, so it has no reviewers) is re-signed **as v3**, even with `markerVersion: 4`: its verdict is final for that commit and base, and v4 couldn't truthfully say which reviewers ran. IDM reads that v3 pass as Claude alone, and accepts it only while `acceptMarkerV3` is on.
+- A v4 entry is never re-signed as v3 (js-spec-idm#97). If `markerVersion` is set back to 3, a re-sign of a v4 review waits ("Not reviewed yet: ...") until it is 4 again, and the ledger refuses a v4-to-v3 re-sign for the same base SHA. Otherwise the reviewers would be dropped, and IDM would read the v3 pass as Claude alone.
 - **Routing** (IDM checks it on its own too). `builder = builderLogins[lowercase(PR author login)]`, the author read from the GitHub API, never from the PR text. A v4 `verdict=pass` counts only when `reviewers` is exactly:
 
 | builder | `reviewers` |
@@ -333,7 +334,8 @@ codex.exe exec --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-c
   2. In a Command Prompt, from the folder and then from `sub`, run: `set NoDefaultCurrentDirectoryInExePath=1& git --version & node --version`. The real versions should print, and never `PLANTED-RAN`.
   3. Control, from the folder: `set NoDefaultCurrentDirectoryInExePath=& git --version`. This should print `PLANTED-RAN`, which shows the check can tell the difference.
   - Last run on 3 December 2026 (Windows 11 26200, git 2.55.0, Node 26.13.1): with the variable set, the real git and node ran from both folders. Without it, the planted `git.bat` ran.
-- **Tripwire.** If Codex's JSON events ever show a command, a file change, an MCP or web call, or another agent, that review is a **FAIL**, an error is logged, and Codex is switched off until Strict Dad restarts. Check the Codex version before turning it back on.
+- **Tripwire.** Only items known to be harmless are allowed in Codex's JSON events: a message, its reasoning, a to-do list and a non-fatal error notice. Anything else is a breach: a command, a file change, an MCP or web call, another agent, a tool Codex is still offered (`view_image`, `request_user_input`), or an item type a newer Codex adds. That review is a **FAIL**, an error is logged, and Codex is switched off until Strict Dad restarts. Check the Codex version before turning it back on.
+- **Errors.** A failed turn is always a fail. A top-level `error` event is a fail only if no turn completes after it: a request that Codex retried reports an error and then completes, and that review counts.
 - **Never set `windows.sandbox` for the reviewer** (it's ignored anyway, because user config is). For comparison, the `unelevated` sandbox on Windows let commands run: a planted program ran through `cmd.exe`, a checkout file was deleted and `127.0.0.1` was reached.
 - **Signing in, once.** Make an empty folder for the reviewer's Codex home (for example `%USERPROFILE%\.jsspec\codex-home`), then, in a new Command Prompt:
 
