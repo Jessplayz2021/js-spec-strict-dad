@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findCodex, checkCodexHome, buildCodexArgs, codexEnv, runCodex, parseCodexOutput, CODEX_FEATURES_OFF } from '../lib/codex.mjs';
+import { findCodex, checkCodexHome, buildCodexArgs, codexEnv, runCodex, parseCodexOutput, CODEX_FEATURES_OFF, HARMLESS_ITEMS } from '../lib/codex.mjs';
 import { SYSTEM_PROMPT, emptyWorkDir } from '../lib/claude.mjs';
 import { FAKE_TOKEN, tmpDir } from './helpers.mjs';
 
@@ -177,13 +177,53 @@ test('parseCodexOutput: a usage limit BEFORE any output is "couldn\'t start"; af
 });
 
 test('parseCodexOutput: ANY command, file change or tool call is a fail (ranCommand), even with a good message', () => {
-  for (const type of ['command_execution', 'file_change', 'mcp_tool_call', 'web_search']) {
-    for (const phase of ['item.started', 'item.completed']) {
+  // The known actions, the tools Codex is still offered (view_image, request_user_input), and any
+  // item type not known to be harmless, including one with no type at all (js-spec-idm#97).
+  for (const type of ['command_execution', 'file_change', 'mcp_tool_call', 'web_search', 'collab_tool_call', 'view_image', 'request_user_input', 'some_new_tool', undefined, 'Not A Type!']) {
+    for (const phase of ['item.started', 'item.updated', 'item.completed']) {
       const r = parseCodexOutput({ stdout: ev({ type: phase, item: { id: 'c', type, status: 'in_progress' } }, MSG, DONE), lastMessage: 'PASS' });
       assert.equal(r.ok, false, `${type} ${phase}`);
-      assert.equal(r.ranCommand, true);
+      assert.equal(r.ranCommand, true, `${type} ${phase}`);
+      assert.match(r.reason, /ran a command or used a tool \((?:[a-z_]+|an unknown item)\)/, `${type} ${phase}`);
     }
   }
+  // The item type Codex reports is named only when it is plain lower-case words.
+  assert.match(parseCodexOutput({ stdout: ev({ type: 'item.started', item: { type: 'view_image' } }, MSG, DONE), lastMessage: 'PASS' }).reason, /\(view_image\)/);
+  assert.match(parseCodexOutput({ stdout: ev({ type: 'item.started', item: { type: '<b>x</b>' } }, MSG, DONE), lastMessage: 'PASS' }).reason, /\(an unknown item\)/);
+});
+
+test('parseCodexOutput: talking, thinking, a to-do list or a non-fatal error item never trips the wire (js-spec-idm#97)', () => {
+  assert.deepEqual([...HARMLESS_ITEMS].sort(), ['agent_message', 'error', 'reasoning', 'todo_list']);
+  const items = [...HARMLESS_ITEMS].map((type) => ({ type: 'item.completed', item: { id: type, type, text: 'x' } }));
+  const r = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, ...items, MSG, DONE), lastMessage: 'the review' });
+  assert.equal(r.ok, true);
+  assert.ok(!r.ranCommand);
+});
+
+test('parseCodexOutput: a top-level error is a fail only when no turn completes after it (js-spec-idm#97)', () => {
+  // A retried request: an error, then the turn completes. The review counts.
+  const retried = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, { type: 'error', message: 'Reconnecting... 1/5' }, MSG, DONE), lastMessage: 'the review' });
+  assert.deepEqual(retried, { ok: true, text: 'the review', cost: 0, turns: 1 });
+  // An error and no completed turn: a fail, with the error's words.
+  const stopped = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, MSG, { type: 'error', message: 'stream disconnected' }), lastMessage: 'the review' });
+  assert.equal(stopped.ok, false);
+  assert.match(stopped.reason, /stream disconnected/);
+  // An error AFTER the completed turn: nothing completed after it, so a fail.
+  const late = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, MSG, DONE, { type: 'error', message: 'late trouble' }), lastMessage: 'the review' });
+  assert.equal(late.ok, false);
+  assert.match(late.reason, /late trouble/);
+  // A failed turn is always a fail, even with a completed one after it, and an error before it is the reason.
+  const failed = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, { type: 'error', message: 'first' }, { type: 'turn.failed', error: { message: 'second' } }, MSG, DONE), lastMessage: 'the review' });
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason, /first/);
+  // A usage limit reported as an error, retried and completed, isn't "couldn't start".
+  const limitRetried = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, { type: 'error', message: LIMIT }, MSG, DONE), lastMessage: 'the review' });
+  assert.equal(limitRetried.ok, true);
+  assert.ok(!limitRetried.couldntStart);
+  // A usage limit as an error with no turn at all is still "couldn't start".
+  const limitOnly = parseCodexOutput({ stdout: ev({ type: 'turn.started' }, { type: 'error', message: LIMIT }), lastMessage: '' });
+  assert.equal(limitOnly.ok, false);
+  assert.equal(limitOnly.couldntStart, true);
 });
 
 // Planted programs: the Windows lookup under codexEnv (NoDefaultCurrentDirectoryInExePath=1,

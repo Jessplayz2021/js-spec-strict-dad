@@ -473,6 +473,23 @@ test('a script or worker type of "module" is not a module load; every real load 
   ]) assert.equal(fails(src), true, src);
 });
 
+test('#97: only a plain "module" is let off after type=/type:; inspector, wasi and node:module still fail there', () => {
+  const fails = (src) => scanJs(src).some((f) => f.rule === 'child-process' && f.severity === 'fail');
+  for (const name of ['inspector', 'node:inspector', 'inspector/promises', 'node:inspector/promises', 'wasi', 'node:wasi', 'node:module']) {
+    for (const src of [
+      `const t = { type: '${name}' };`,
+      `const pkg = { "type": "${name}" };`,
+      `const tag = \`<script type="${name}">\`;`,
+      `new Worker(url, { type: \`${name}\` });`,
+      `const tag = "<script type = '${name}'>";`,
+    ]) assert.equal(fails(src), true, src);
+  }
+  // The plain "module" after type stays a script or worker kind, in every quote style.
+  for (const src of ["new Worker(url, { type: 'module' });", 'const pkg = { "type": "module" };', 'const t = { type: `module` };', "const tag = \"<script type='module'>\";"]) {
+    assert.equal(fails(src), false, src);
+  }
+});
+
 test('V4-4: test files may talk to 127.0.0.1/localhost only', () => {
   // Built from parts, so this test file doesn't itself contain what the test-network rule hunts for.
   const F = ['fet', 'ch'].join('');

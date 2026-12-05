@@ -269,8 +269,9 @@ const SHELL_RULES = [
   { id: 'child-process', re: /\bprocess\s*(?:\.\s*(?:binding|_linkedBinding|execve|dlopen)\b|\[)/g, msg: 'uses process.binding/execve/dlopen or a computed process property.' },
   // A type of "module" (<script type="module">, { type: 'module' }, "type": "module") is a script or
   // worker kind, never a module load: specifiers sit after import/from/require(, and computed
-  // import() and require() are hard fails above, so such a string can't get into one.
-  { id: 'child-process', on: 'strings', re: /(?<!\btype["'`]?\s*[=:]\s*)(["'`])(?:node:)?(?:inspector|inspector\/promises|wasi|module)\1/g, msg: 'loads node:inspector, node:wasi or node:module (ways to run code or hook the loader).' },
+  // import() and require() are hard fails above, so such a string can't get into one. Only a plain
+  // "module" is let off after type=/type:; inspector, wasi and node:module never are (js-spec-idm#97).
+  { id: 'child-process', on: 'strings', re: /(["'`])(?:(?:node:)?(?:inspector|inspector\/promises|wasi)|node:module)\1|(?<!\btype["'`]?\s*[=:]\s*)(["'`])module\2/g, msg: 'loads node:inspector, node:wasi or node:module (ways to run code or hook the loader).' },
   { id: 'exec', re: /(?<![.\w$])(?:exec|execSync)\s*\(/g, msg: 'calls exec/execSync, which run a string through a shell.' },
   { id: 'shell-binary', on: 'strings', re: /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'`](?:cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|bash|sh)["'`]/gi, msg: 'starts a shell (cmd/powershell/bash) as a program. Make sure no untrusted text reaches its arguments.', severity: 'warn' },
 ];
