@@ -1754,3 +1754,22 @@ test('#102 re-signing after the switch to v4: a v3 verdict is re-signed as v3 (n
   assert.equal(v4.reviewers, 'claude:pass,codex:pass');
   assert.equal(v4.wf, M2);
 });
+
+test('#97 a v4 review is never re-signed as v3: with markerVersion rolled back, the re-sign waits and nothing is signed', async (t) => {
+  const M2 = SHA('2');
+  const onM2 = run(SHA('a'), { id: 4242, created_at: '2026-12-01T11:00:00Z', referenced_workflows: [{ path: `${ME}/js-spec-strict-dad/.github/workflows/strict-dad.yml@main`, sha: M2 }] });
+  const ledger = new Ledger(null);
+  await once(setup(t, { w: byAgent(), ledger, config: V4 }));
+  assert.equal(ledger.final(K()).version, 4);
+  const posted = ledger.history(K()).length;
+  // markerVersion back at 3 (no config: today's default), and a newer pipeline to re-sign for.
+  const ctx = setup(t, { w: world({ repos: { 'js-spec-hub': [pr({ user: 'jsspec-agent' })] }, runs: { [SHA('a')]: [run(SHA('a')), onM2] } }), ledger, trustedShas: () => new Set([WF, M2]) });
+  await once(ctx);
+  assert.equal(ctx.runs.length + ctx.codexRuns.length, 0, 'no AI run');
+  assert.equal(ledger.history(K()).length, posted, 'nothing new in the ledger');
+  assert.equal(ledger.final(K()).version, 4);
+  assert.equal(ledger.final(K()).reviewers, 'claude:pass,codex:pass');
+  assert.equal(ctx.state.recent[0].state, 'waiting');
+  assert.match(ctx.w.written.statuses.at(-1).body.description, /^Not reviewed yet: this commit was signed at marker v4/);
+  assert.doesNotMatch(lastReview(ctx.w) ?? '', /<!-- strict-dad:v3 /, 'no v3 marker posted');
+});

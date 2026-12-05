@@ -367,6 +367,17 @@ test('ledger v4: entries keep version and reviewers; a re-sign carries the revie
   // Re-sign for a newer pipeline: same base SHA, so the reviewers must stay.
   assert.throws(() => l.record(k, { ...base, wf: 'f'.repeat(40), version: 4, reviewers: 'claude:pass' }), /carry over the earlier reviewers/);
   assert.equal(l.record(k, { ...base, wf: 'f'.repeat(40), version: 4, reviewers: 'claude:pass,codex:pass' }).wf, 'f'.repeat(40));
+  // #97: never back from v4 to v3 for the same base SHA (with or without a version field), and the
+  // refused re-sign leaves the ledger as it was. A new base SHA is a new review, so v3 is fine there.
+  for (const v3 of [{ version: 3 }, {}, { version: 3, reviewers: null }]) {
+    assert.throws(() => l.record(k, { ...base, wf: 'e'.repeat(40), ...v3 }), /signed at marker v4; a re-sign can't go back to v3/, JSON.stringify(v3));
+  }
+  assert.equal(l.final(k).version, 4);
+  assert.equal(l.final(k).wf, 'f'.repeat(40));
+  assert.equal(new Ledger(file).history(k).length, 2, 'nothing saved');
+  assert.equal(l.record(k, { ...base, basesha: 'd'.repeat(40), version: 3 }).version, 3, 'a new base SHA may be signed at v3');
+  l.record(k, { ...base, basesha: 'd'.repeat(40), wf: 'f'.repeat(40), version: 3 });
+  assert.equal(l.final(k).version, 3, 'v3 to v3 re-sign still works');
   assert.throws(() => l.record(ledgerKey('Jessplayz2021/js-spec-hub', 13, H, 'main'), { ...base, version: 4, reviewers: 'claude:pass,codex:fail' }), /valid reviewers/);
   assert.throws(() => l.record(ledgerKey('Jessplayz2021/js-spec-hub', 13, H, 'main'), { ...base, version: 4 }), /valid reviewers/);
   // A v3 entry has none.
