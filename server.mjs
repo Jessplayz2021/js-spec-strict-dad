@@ -24,7 +24,7 @@ import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } fro
 import { demoGitHub, demoRunClaude, demoRunCodex, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
 import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
-import { loadOrCreateKey, keyPath, verifyMarker } from './lib/marker.mjs';
+import { loadOrCreateKey, keyPath, verifyMarker, parseCounts } from './lib/marker.mjs';
 import { Ledger, ledgerKey, sameTuple } from './lib/ledger.mjs';
 import { createGitHubStatusReader, actionsDown, showBanner } from './lib/ghstatus.mjs';
 import crypto from 'node:crypto';
@@ -76,13 +76,17 @@ function readJson(req, max = 16 * 1024) {
 
 const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
 /**
- * /api/verify for IDM (marker v3 and v4). Strict request types; `valid` means the marker is
- * authentic and current: the MAC is right, the fields match the request, and the ledger's final
- * tuple for repo|pr|head|base equals the marker's tuple exactly, including its version and (v4)
- * reviewers: a v4 marker whose ledger entry has no reviewers is never valid. The answer carries
- * `reviewers` (exactly as in the marker; null for v3) and `version` (3 or 4). Whether the tuple is
- * mergeable (verdict, ci, cireason, and for v4 the routing rule) is IDM's rule. Anything uncertain
- * is { valid: false, reason }. -> { status, body }
+ * /api/verify for IDM (marker v3, v4 and v5, whatever markerVersion is). Strict request types;
+ * `valid` means the marker is authentic and current: the MAC is right, the fields match the request,
+ * and the ledger's final tuple for repo|pr|head|base equals the marker's tuple exactly, including its
+ * version, (v4, v5) reviewers and (v5) counts and forced: a marker whose ledger entry lacks any of
+ * them is never valid. The answer carries `reviewers` (exactly as in the marker; null for v3) and
+ * `version` (3, 4 or 5). A v5 answer also carries the signed `counts` (exactly as in the marker),
+ * `forced` (0 or 1) and `perReviewer`: those counts read, per reviewer, as { critical, high, needsjess },
+ * or null for a reviewer that gave no readable verdict (js-spec-idm#134; IDM reads the counts from
+ * here, never from the ledger's desc). v3 and v4 answers are exactly as before. Whether the tuple
+ * is mergeable (verdict, ci, cireason, the routing rule, a sign-off) is IDM's rule. Anything
+ * uncertain is { valid: false, reason }. -> { status, body }
  */
 export function verifyRequest(b, key, ledger) {
   const bad = { status: 400, body: { valid: false, reason: 'bad-request' } };
@@ -94,7 +98,7 @@ export function verifyRequest(b, key, ledger) {
   try {
     const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base });
     if (!r.ok) return { status: 200, body: { valid: false, reason: r.reason } };
-    const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha, reviewers: r.reviewers, version: r.version };
+    const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha, reviewers: r.reviewers, version: r.version, ...(r.version === 5 ? { counts: r.counts, forced: r.forced, perReviewer: parseCounts(r.counts) } : {}) };
     const no = (reason) => ({ status: 200, body: { valid: false, reason, ...fields } });
     if (!ledger) return no('no-ledger');
     const lk = ledgerKey(r.repo, r.pr, r.head, r.base);
@@ -115,7 +119,7 @@ export function reviewersInfo(config, codex = null) {
   const on = config.reviewers.codex.enabled;
   const codexWord = on ? (codex?.error ? 'on, but not found' : 'on') : 'off';
   const builders = Object.entries(config.builderLogins).map(([l, b]) => `${l} = ${b}`).join(', ') || 'none';
-  const line = `Claude${config.reviewers.claude.enabled ? '' : ' (off)'} + Codex (${codexWord}). Marker v${config.markerVersion}${config.markerVersion === 4 ? `; builders: ${builders}` : '; Claude reviews every PR'}.`;
+  const line = `Claude${config.reviewers.claude.enabled ? '' : ' (off)'} + Codex (${codexWord}). Marker v${config.markerVersion}${config.markerVersion >= 4 ? `; builders: ${builders}` : '; Claude reviews every PR'}.`;
   return { line, markerVersion: config.markerVersion, claude: config.reviewers.claude.enabled, codex: on, codexError: on && codex?.error ? codex.error : null, builderLogins: config.builderLogins, warnings: [...(config.warnings ?? [])] };
 }
 
