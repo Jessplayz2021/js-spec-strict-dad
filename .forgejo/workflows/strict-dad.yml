@@ -1,0 +1,139 @@
+# strict-dad-forge-pipeline: v1
+# JS SPEC // STRICT DAD - the reusable review pipeline for FORGE (Forgejo Actions, F5).
+#
+# Every repo Jess switched to Forge calls this from .forgejo/workflows/strict-dad-forge.yml, pinned
+# to a commit of js-spec-strict-dad (checks/forge-ci.mjs, forgeCallerText). Forgejo expands it on
+# the server (the calling job has no runs-on), so its jobs show up in the run as Tests and Security.
+#
+#   Security   checks/security.mjs on the pull request's changes (never runs PR code)
+#   Tests      node --check on every .js/.mjs/.cjs, then npm test (runs PR code)
+#
+# The third check, the AI review, comes from the reviewer on Jess's PC. Neither the reviewer nor
+# IDM trusts commit statuses (anyone with Write, or a job token, can post one): they read the RUN
+# through Forge's API and check the caller file at the head commit (docs/f5-strict-dad.md in
+# js-spec-forge). Keep the job names Tests and Security.
+#
+# Differences from .github/workflows/strict-dad.yml, on purpose:
+#   - runs-on is our runner's only label, docker (a fresh node:22-bookworm container per job, in
+#     the jsspec-forge-ci box behind its firewall). So the tests run on Node 22, not 26.
+#   - No third-party actions at all: the code is fetched with plain git, and the job token reaches
+#     git only through GIT_CONFIG_* variables in that one step (never a URL, argv or .git/config).
+#   - No status jobs and no Attest job: Forgejo posts each job's status itself, and a Forgejo OIDC
+#     token can't say which workflow a job ran in (no job_workflow_ref), so it would prove nothing.
+#   - Security runs first; Tests (the only job that runs PR code) starts only after it.
+#
+# The checkers are embedded below (tools/embed.mjs keeps them identical to checks/), so the code
+# that judges a pull request always comes from js-spec-strict-dad at the pinned commit.
+
+name: Strict Dad
+
+# No inputs: nothing a caller passes can change what Tests or Security do.
+on:
+  workflow_call:
+
+jobs:
+  security:
+    name: Security
+    runs-on: docker
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the base and the PR head (with history, to diff them)
+        shell: bash
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORGE_JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "No pull request to check."; exit 1; }
+          git init -q -b strict-dad-work .
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: token $FORGE_JOB_TOKEN" GIT_TERMINAL_PROMPT=0
+          git fetch -q --no-tags "$SERVER/$REPO.git" "+refs/pull/$PR_NUMBER/head:refs/strict-dad/head" "+refs/heads/$BASE_REF:refs/strict-dad/base"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 FORGE_JOB_TOKEN
+          [ "$(git rev-parse refs/strict-dad/head)" = "$HEAD_SHA" ] || { echo "The PR head moved while this ran: a newer run will check it."; exit 1; }
+          git cat-file -e "$BASE_SHA^{commit}"
+          git -c advice.detachedHead=false checkout -q "$HEAD_SHA"
+
+      - name: Unpack Strict Dad's checker (from js-spec-strict-dad, not from the PR)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/strict-dad"
+          cat > "$RUNNER_TEMP/strict-dad/security.mjs" <<'STRICT_DAD_SECURITY_EOF'
+          STRICT_DAD_SECURITY_EOF
+
+      - name: Run the security checks
+        id: check
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node "$RUNNER_TEMP/strict-dad/security.mjs" --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests
+    needs: security
+    runs-on: docker
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the PR head
+        shell: bash
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORGE_JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "No pull request to check."; exit 1; }
+          git init -q -b strict-dad-work .
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: token $FORGE_JOB_TOKEN" GIT_TERMINAL_PROMPT=0
+          git fetch -q --no-tags --depth=1 "$SERVER/$REPO.git" "+refs/pull/$PR_NUMBER/head:refs/strict-dad/head"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 FORGE_JOB_TOKEN
+          [ "$(git rev-parse refs/strict-dad/head)" = "$HEAD_SHA" ] || { echo "The PR head moved while this ran: a newer run will check it."; exit 1; }
+          git -c advice.detachedHead=false checkout -q "$HEAD_SHA"
+
+      - name: Unpack Strict Dad's test helper (from js-spec-strict-dad, not from the PR)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/strict-dad"
+          cat > "$RUNNER_TEMP/strict-dad/tests.mjs" <<'STRICT_DAD_TESTS_EOF'
+          STRICT_DAD_TESTS_EOF
+
+      - name: Plan (install, npm test)
+        id: plan
+        shell: bash
+        run: node "$RUNNER_TEMP/strict-dad/tests.mjs" plan --repo . --output "$GITHUB_OUTPUT"
+
+      - name: node --check every .js/.mjs/.cjs
+        shell: bash
+        run: node "$RUNNER_TEMP/strict-dad/tests.mjs" syntax --repo .
+
+      - name: npm ci (only when package-lock.json pins packages)
+        if: steps.plan.outputs.install == 'ci'
+        shell: bash
+        run: npm ci --no-audit --no-fund
+
+      # npm puts ./node_modules/.bin first on PATH, so a committed node_modules/.bin/node would
+      # replace node itself. Without an npm ci there is no node_modules to keep: remove it.
+      - name: Remove committed node_modules (a PR can't ship its own node)
+        if: steps.plan.outputs.install != 'ci'
+        shell: bash
+        run: find . -name node_modules -type d -prune -exec rm -rf {} +
+
+      - name: Refuse a node shim from any package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . -path '*/node_modules/.bin/node*' -print -quit | grep -q .; then echo "A node_modules/.bin/node shim would replace node: refusing to run the tests."; exit 1; fi
+
+      - name: npm test
+        if: steps.plan.outputs.test == 'yes'
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=768
+        run: npm test

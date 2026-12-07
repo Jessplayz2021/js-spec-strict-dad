@@ -1,0 +1,14 @@
+# JS SPEC // STRICT DAD on Forge - every pull request here gets Strict Dad's tests and security checks.
+# The pipeline lives in Jessplayz2021/js-spec-strict-dad (.forgejo/workflows/strict-dad.yml), pinned below by
+# commit. Strict Dad and IDM accept this file only exactly as written, with a pipeline commit from
+# trusted-pipeline.json. Changing it changes this repo's own checks: Jess decides, in IDM.
+
+name: Strict Dad
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+jobs:
+  strict-dad:
+    uses: Jessplayz2021/js-spec-strict-dad/.forgejo/workflows/strict-dad.yml@__PIPELINE_SHA__
