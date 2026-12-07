@@ -201,6 +201,16 @@ test('self-change: .github/, .npmrc, .gitattributes, deleted tests, reachable sc
   const run = (changes, b = pkg('node --test tests/'), h = b) => selfChangeFindings({ changes, basePkg: b, headPkg: h }).map((f) => f.rule);
   assert.deepEqual(run([{ path: '.github/workflows/strict-dad.yml' }]), ['workflow-change']);
   assert.deepEqual(run([{ path: 'x.yml', from: '.github/x.yml' }]), ['workflow-change'], 'renamed out of .github/');
+  // F5: Forgejo reads .forgejo/workflows (then .gitea/, then .github/): those folders are its own checks too.
+  for (const p of ['.forgejo/workflows/strict-dad-forge.yml', '.forgejo/actions/x.yml', '.gitea/workflows/test.yml', '.Forgejo/workflows/a.yml', '.GITHUB/workflows/a.yml']) {
+    assert.deepEqual(run([{ path: p }]), ['workflow-change'], p);
+  }
+  assert.deepEqual(run([{ path: 'docs/x.md', from: '.forgejo/workflows/ci.yml' }]), ['workflow-change'], 'renamed out of .forgejo/');
+  const msg = (p) => selfChangeFindings({ changes: [{ path: p }], basePkg: null, headPkg: null })[0].message;
+  assert.match(msg('.forgejo/workflows/a.yml'), /^changes \.forgejo\/: /);
+  assert.match(msg('.Gitea/x'), /^changes \.gitea\/: /);
+  assert.match(msg('.github/x'), /^changes \.github\/: /, 'the .github/ message is unchanged');
+  for (const p of ['forgejo/x.yml', 'docs/.forgejo-notes.md', 'a/.forgejo/workflows/x.yml', '.forgejox/y']) assert.deepEqual(run([{ path: p }]), [], `${p} is not a workflow folder`);
   assert.deepEqual(run([{ path: '.npmrc' }]), ['npmrc-change']);
   assert.deepEqual(run([{ path: 'public/.gitattributes' }]), ['gitattributes-change']);
   assert.deepEqual(run([{ path: 'tests/a.test.mjs', deleted: true }]), ['test-deleted']);
