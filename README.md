@@ -67,7 +67,7 @@ It judges only **lines the PR adds or changes** (against the merge base, always 
 | Tests stay local | in `tests/` files (otherwise exempt from the code rules): `fetch`, `http(s).request/get` to anything but a literal `127.0.0.1`/`localhost` URL, and `net`/`tls`/`dgram` connections. |
 | No committed node_modules, .bin/ or executables | a `node_modules/` folder anywhere, any `.bin/` folder, or a file with mode `100755`. |
 | Shell scripts | `bash -n` (no bash at all is a failure), then `shellcheck --severity=warning`. |
-| Changes to its own checks | **a warning, never a failure.** It's decided from the compare file list by the reviewer and by IDM, never from this job's status. The status says "Passed; changes its own checks (Jess decides in IDM)". It covers `.github/`, any `.npmrc` or `.gitattributes`, committed `node_modules/`, `.bin/` or executable files, a changed `engines` field, deleted or renamed-away tests (`test/`, `tests/`, `Tests/` (leaving them always counts), and files named like tests anywhere: `*test*.js/mjs/cjs/ts`, `*_test.*`, `*.spec.*`, `*.test.*`, `test.*`), and a changed `test`/`pretest`/`posttest` or install (`preinstall`/`install`/`postinstall`/`prepare`) script or any script those reach: `npm run [-s\|--silent] x`, `npm test`, `yarn x`, `node --run x`, `npm-run-all`/`run-s`/`run-p` (with globs), and env/`cross-env`/`npx` prefixes. It also covers files those scripts run directly, and `--prefix dir` packages (`dir/package.json`). |
+| Changes to its own checks | **a warning, never a failure.** It's decided from the compare file list by the reviewer and by IDM, never from this job's status. The status says "Passed; changes its own checks (Jess decides in IDM)". It covers `.github/`, `.forgejo/` and `.gitea/` (the folders Forgejo reads workflows from; any letter case), any `.npmrc` or `.gitattributes`, committed `node_modules/`, `.bin/` or executable files, a changed `engines` field, deleted or renamed-away tests (`test/`, `tests/`, `Tests/` (leaving them always counts), and files named like tests anywhere: `*test*.js/mjs/cjs/ts`, `*_test.*`, `*.spec.*`, `*.test.*`, `test.*`), and a changed `test`/`pretest`/`posttest` or install (`preinstall`/`install`/`postinstall`/`prepare`) script or any script those reach: `npm run [-s\|--silent] x`, `npm test`, `yarn x`, `node --run x`, `npm-run-all`/`run-s`/`run-p` (with globs), and env/`cross-env`/`npx` prefixes. It also covers files those scripts run directly, and `--prefix dir` packages (`dir/package.json`). |
 
 Only the top-level `tests/` folder is exempt from the code-pattern rules; nothing under `public/` or `lib/` ever is.
 
@@ -408,6 +408,17 @@ Notes for those steps:
 | `codexDailyCap` | 20 | Codex runs per day |
 | `codexPath` | `""` | Codex CLI override (absolute path) |
 | `codexHome` | `""` | the reviewer's own CODEX_HOME (absolute); required to enable Codex; see "Codex sandbox" |
+| `forge` | off | F5: `{ "url": "http://127.0.0.1:4210", "repos": ["js-spec-..."], "tokenFile": "<absolute path>" }`. Only the repos Jess lists are checked the Forge way (see "Forge (F5)"); anything malformed switches Forge off with a warning |
+
+## Forge (F5)
+
+Design, threat table and rollout: `docs/f5-strict-dad.md` in **js-spec-forge**. In short:
+
+- **GitHub repos don't change.** `lib/ci.mjs` and `checks/attest.mjs` don't read the Forge setting; Tests, Security and Attest must still run on GitHub-hosted runners there.
+- **Forge is a per-repo opt-in** (`forge.repos`, Jess's `config.json`). For a listed repo, `checks/forge-ci.mjs` decides CI: the caller `.forgejo/workflows/strict-dad-forge.yml` at the head is exactly `forgeCallerText(<sha>)` with a trusted pipeline commit whose `.forgejo/workflows/strict-dad.yml` is the Forge pipeline; no file of that name in `.github/workflows` or `.gitea/workflows`; the newest run of it for this head and this PR (Forge's runs API and event payload, not a fork) is green, with Tests and Security green on the `docker` label; the base head is an ancestor of the head; no other PR shares the head.
+- **No OIDC root of trust on Forge.** Forgejo 17 mints job OIDC tokens, but they name only the caller workflow (no `job_workflow_ref`) and no runner, and they are signed by a key inside the Forge box. So the pinned, content-addressed caller plus Forge's runs API is the check, and it trusts Forge as much as the GitHub path trusts GitHub.
+- **Writes** (`lib/forgewrite.mjs`): the signed review as a PR comment, and optionally the `strict-dad/ai-review` status. Nothing else, in JS Spec repos only.
+- `checks/forge-ci.mjs` has no imports, like `checks/attest.mjs`: IDM vendors it.
 
 ## Soft gate now, hard gate with GitHub Pro (honestly)
 

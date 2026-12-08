@@ -845,7 +845,10 @@ jobs:
             const touched = (p) => changes.some((c) => c.path === p || c.from === p);
             for (const c of changes) {
               for (const p of [c.path, c.from].filter(Boolean)) {
-                if (/^\.github\//.test(p)) { add(p, 'workflow-change', 'changes .github/'); break; }
+                // Every folder a forge reads workflows from: GitHub's, and Forgejo's (.forgejo/, then .gitea/,
+                // then .github/). Any letter case: a case-insensitive file system could still check it out.
+                const wf = /^\.(github|forgejo|gitea)\//i.exec(p);
+                if (wf) { add(p, 'workflow-change', `changes .${wf[1].toLowerCase()}/`); break; }
                 if (/(?:^|\/)\.npmrc$/.test(p)) { add(p, 'npmrc-change', 'changes .npmrc'); break; }
                 if (/(?:^|\/)\.gitattributes$/.test(p)) { add(p, 'gitattributes-change', 'changes .gitattributes (it decides how git shows diffs)'); break; }
                 if (/(?:^|\/)node\.config\.json$/i.test(p)) { add(p, 'node-config-change', 'changes node.config.json (Node can read test-runner options from it)'); break; }
@@ -992,7 +995,7 @@ jobs:
             ['dependencies', 'No new npm dependencies'],
             ['lockfile', 'Lockfile sanity'],
             ['scripts', 'Shell scripts: bash -n and shellcheck'],
-            ['self', 'Changes to its own checks (.github/, .npmrc, .gitattributes, npm test scripts)'],
+            ['self', 'Changes to its own checks (.github/, .forgejo/, .gitea/, .npmrc, .gitattributes, npm test scripts)'],
           ];
 
           /** Runs every check. Returns { ok, checks: [{ id, title, status, findings, notes }], changedFiles, selfChange }. */

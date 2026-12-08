@@ -1,12 +1,13 @@
 // Copies checks/*.mjs into the reusable workflow, between their heredoc lines.
 //
-//   node tools/embed.mjs           rewrite .github/workflows/strict-dad.yml
-//   node tools/embed.mjs --check   exit 1 if the workflow's copies differ from checks/ (the tests do this too)
+//   node tools/embed.mjs           rewrite .github/workflows/strict-dad.yml and .forgejo/workflows/strict-dad.yml
+//   node tools/embed.mjs --check   exit 1 if a workflow's copies differ from checks/ (the tests do this too)
 //
 // Why embed at all: a calling repo's GITHUB_TOKEN can only read the calling repo, so a job there
 // can't check out this private repo to fetch the checker. GitHub itself fetches the reusable
 // workflow file (thanks to the Actions access setting), so whatever is written inside that file
 // arrives with it, at exactly the ref the caller named. Nothing in the pull request can change it.
+// Forge (F5) is the same: Forgejo reads the pipeline at the commit the caller pins.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKFLOW = path.join(ROOT, '.github', 'workflows', 'strict-dad.yml');
+export const FORGE_WORKFLOW = path.join(ROOT, '.forgejo', 'workflows', 'strict-dad.yml');
+export const WORKFLOWS = Object.freeze([WORKFLOW, FORGE_WORKFLOW]);
 export const EMBEDS = Object.freeze({
   STRICT_DAD_SECURITY_EOF: 'checks/security.mjs',
   STRICT_DAD_TESTS_EOF: 'checks/tests.mjs',
@@ -70,15 +73,18 @@ export function extract(workflowText) {
 const readRel = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const current = fs.readFileSync(WORKFLOW, 'utf8');
-  const next = embed(current, readRel);
-  if (process.argv.includes('--check')) {
-    if (next !== current) {
-      console.error('The workflow\'s embedded checks are out of date. Run: node tools/embed.mjs');
-      process.exitCode = 1;
-    } else console.log('Embedded checks match checks/.');
-  } else {
-    fs.writeFileSync(WORKFLOW, next);
-    console.log(next === current ? 'Already up to date.' : `Updated ${path.relative(ROOT, WORKFLOW)}.`);
+  for (const file of WORKFLOWS) {
+    const current = fs.readFileSync(file, 'utf8');
+    const next = embed(current, readRel);
+    const rel = path.relative(ROOT, file);
+    if (process.argv.includes('--check')) {
+      if (next !== current) {
+        console.error(`${rel}: the embedded checks are out of date. Run: node tools/embed.mjs`);
+        process.exitCode = 1;
+      } else console.log(`${rel}: embedded checks match checks/.`);
+    } else {
+      fs.writeFileSync(file, next);
+      console.log(next === current ? `${rel}: already up to date.` : `Updated ${rel}.`);
+    }
   }
 }
