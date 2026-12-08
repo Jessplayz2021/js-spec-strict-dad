@@ -1052,9 +1052,13 @@ test('#83 concurrency above 3 runs 3 at most; the default runs 1', async (t) => 
 test('#83 concurrency 2: two PRs are reviewed side by side, each its own full review (own checkout, prompt, marker)', async (t) => {
   const h = heldRuns();
   const dirs = [];
+  // Which head each checkout was made for. The two concurrent checkouts can start in either
+  // order, so a review is matched to its head by its checkout, never by position in `dirs`.
+  const shaOfDir = new Map();
   const checkout = async ({ sha }) => {
     const dir = path.join(os.tmpdir(), `strict-dad-fake-${sha.slice(0, 6)}`);
     dirs.push(dir);
+    shaOfDir.set(dir, sha);
     return { dir, removed: [], cleanup: async () => {} };
   };
   const w = world({ repos: { 'js-spec-hub': hubPrs([1, 2, 3]) } });
@@ -1081,7 +1085,7 @@ test('#83 concurrency 2: two PRs are reviewed side by side, each its own full re
     const n = dirs.indexOf(dir) + 1;
     assert.ok(n >= 1, 'the CLI gets its own review\'s checkout');
     assert.ok(r.prompt.includes(dir));
-    assert.ok(r.prompt.includes(SHA(String(n))), 'and its own PR\'s head');
+    assert.ok(r.prompt.includes(shaOfDir.get(dir)), 'and its own PR\'s head');
     assert.equal(r.timeoutMs, 15 * 60_000, 'the same timeout');
   }
   assert.equal(w.written.reviews.length, 3, 'one review comment per PR');
