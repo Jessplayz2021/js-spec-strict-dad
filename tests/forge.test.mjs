@@ -181,7 +181,8 @@ test('checks/forge-ci.mjs stands alone: no imports at all (IDM vendors it)', () 
 
 test('the opt-in: off by default, all-or-nothing, and only for repos Jess listed', () => {
   assert.deepEqual(normalizeConfig({}).forge, { url: '', repos: [], tokenFile: '' });
-  const on = normalizeConfig({ forge: { url: 'http://127.0.0.1:4210', repos: [NAME], tokenFile: 'C:\\Users\\x\\.jsspec\\forge.token' } });
+  // An absolute path on whatever system runs the tests: CI is Linux, where a C:\ path isn't absolute.
+  const on = normalizeConfig({ forge: { url: 'http://127.0.0.1:4210', repos: [NAME], tokenFile: path.join(ROOT, 'forge.token') } });
   assert.equal(on.forge.url, 'http://127.0.0.1:4210');
   assert.equal(forgeOptedIn(on, NAME), true);
   for (const n of ['js-spec-hub', 'JS-SPEC-MATSUMI', `${NAME} `, '']) assert.equal(forgeOptedIn(on, n), false, n);
