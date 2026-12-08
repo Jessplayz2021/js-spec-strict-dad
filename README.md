@@ -408,7 +408,7 @@ Notes for those steps:
 | `codexDailyCap` | 20 | Codex runs per day |
 | `codexPath` | `""` | Codex CLI override (absolute path) |
 | `codexHome` | `""` | the reviewer's own CODEX_HOME (absolute); required to enable Codex; see "Codex sandbox" |
-| `forge` | off | F5: `{ "url": "http://127.0.0.1:4210", "repos": ["js-spec-..."], "tokenFile": "<absolute path>" }`. Only the repos Jess lists are checked the Forge way (see "Forge (F5)"); anything malformed switches Forge off with a warning |
+| `forge` | off | F5: `{ "url": "http://127.0.0.1:4210", "repos": ["js-spec-..."], "tokenFile": "<absolute path>", "postStatus": false }`. Only the repos Jess lists are checked the Forge way (see "Forge (F5)"); anything malformed switches Forge off with a warning. `postStatus` (F5-b, default off) also sets `strict-dad/ai-review` on Forge, which needs Write on the repo |
 
 ## Forge (F5)
 
@@ -419,6 +419,14 @@ Design, threat table and rollout: `docs/f5-strict-dad.md` in **js-spec-forge**. 
 - **No OIDC root of trust on Forge.** Forgejo 17 mints job OIDC tokens, but they name only the caller workflow (no `job_workflow_ref`) and no runner, and they are signed by a key inside the Forge box. So the pinned, content-addressed caller plus Forge's runs API is the check, and it trusts Forge as much as the GitHub path trusts GitHub.
 - **Writes** (`lib/forgewrite.mjs`): the signed review as a PR comment, and optionally the `strict-dad/ai-review` status. Nothing else, in JS Spec repos only.
 - `checks/forge-ci.mjs` has no imports, like `checks/attest.mjs`: IDM vendors it.
+
+### Reviewing Forge pull requests (F5-b)
+
+- **Polling.** After GitHub, every poll also lists the open PRs of the repos in `forge.repos` on Forge, as the `jsspec-strict-dad` Forge account (token from `forge.tokenFile`, kept in memory and redacted from logs). Same rules: same-repo PRs only, drafts as `reviewDrafts` says, nothing starts while the Forge pipeline runs, and a PR with no run waits `missingCiMinutes`, then gets a signed CI fail. The GitHub Actions outage wait is GitHub's only. A Forge problem never stops GitHub reviews, and the other way round.
+- **The same review.** `lib/forgehost.mjs` holds everything Forge-specific: the PR (`forgePr`), the diff of the PR (`GET .../pulls/{n}.diff`, used only when Forge's `merge_base` is the frozen base SHA, else it waits), the changed-file list as a cross-check, the head's tree, file modes from git's diff text (a mode git didn't print counts as executable, so Jess signs it off), the checkout from Forge (token in a git header for `http://127.0.0.1:<port>` only) and the answer. Anything that couldn't be inspected is a signed fail, as on GitHub; an answer of an unexpected shape is an error and a retry.
+- **Markers and the ledger are kept apart.** A Forge review is signed in the domain `forge@127.0.0.1:<port>`, which goes first in the MAC message (`lib/marker.mjs`); its ledger key starts with that domain (`lib/ledger.mjs` `platformRepo`). GitHub markers and keys are exactly as before. So a GitHub marker never verifies for a Forge PR and a Forge marker never for GitHub. `/api/verify` takes an optional `forge` (the Forge URL): it must be this Strict Dad's `forge.url` and the repo must be in `forge.repos`. Content-keyed fails (tree, patch-id) stay shared: a signed content fail counts on both platforms.
+- **Writes.** One PR comment with the signed review. The status only when `forge.postStatus` is `true`.
+- **The page** marks Forge PRs "(Forge)" and links them to Forge. Retry, Review next and Clear send the platform.
 
 ## Soft gate now, hard gate with GitHub Pro (honestly)
 
