@@ -30,6 +30,10 @@
 //
 // verifyForgeCi(...) -> { pass: true, wf, run } | { pass: false, temporary, missing?, reason, wf: 'none' }.
 // Never throws. temporary = not a verdict (wait, sign nothing). missing = no run yet.
+//
+// F5-b: what this file assumes about Forge's answers that F5 could only read in Forgejo's source
+// (UNCONFIRMED until the pilot) is in ONE place, FORGE_SHAPES below, plus jobMatches (a job's name)
+// and forgeIsAncestor (compare with SHAs). If the pilot finds another shape, only those change.
 
 export const FORGE_CALLER_FILE = 'strict-dad-forge.yml';
 export const FORGE_CALLER_PATH = `.forgejo/workflows/${FORGE_CALLER_FILE}`;
@@ -43,7 +47,24 @@ export const PIPELINE_REPO = 'Jessplayz2021/js-spec-strict-dad';
 export const SHA_PLACEHOLDER = '__PIPELINE_SHA__';
 
 const SHA = /^[0-9a-f]{40}$/;
-const RUNNING = new Set(['waiting', 'running', 'blocked', 'unknown']);
+/**
+ * Forge's answer shapes, as read in Forgejo 17's source (UNCONFIRMED: each is an item on the F5
+ * pilot checklist in js-spec-forge's docs/f5-strict-dad.md):
+ *   runsKey    GET /repos/{o}/{r}/actions/runs answers { [runsKey]: [run, ...] }
+ *   jobsKey    GET /repos/{o}/{r}/actions/runs/{id}/jobs answers { [jobsKey]: [job, ...] }
+ *   running    run statuses that mean "not finished yet" (wait)
+ *   success    the one run and job status that is green
+ *   cancelled  the run status that means "re-run it" (wait, never a signed fail)
+ * Any other status of the newest run is a failure (signed). A status that isn't a string waits.
+ */
+export const FORGE_SHAPES = Object.freeze({
+  runsKey: 'workflow_runs',
+  jobsKey: 'jobs',
+  running: Object.freeze(['waiting', 'running', 'blocked', 'unknown']),
+  success: 'success',
+  cancelled: 'cancelled',
+});
+const RUNNING = new Set(FORGE_SHAPES.running);
 const MAX_PAYLOAD = 1024 * 1024;
 
 /** The one caller file Strict Dad and IDM accept, for pipeline commit `sha`. */
@@ -91,6 +112,21 @@ const sameList = (a, b) => Array.isArray(a) && a.length === b.length && a.every(
 export const jobMatches = (name, want) => typeof name === 'string' && (name === want || name.endsWith(` / ${want}`) || name.endsWith(`/${want}`));
 
 class Wait extends Error {}
+
+const runsPath = (owner, name, head) => `/repos/${owner}/${name}/actions/runs?event=pull_request&head_sha=${head}`;
+
+/**
+ * For the poller (F5-b): before a review starts, is a Strict Dad run for this head still going?
+ * Read-only, and only the caller file's pull_request runs for exactly this commit count.
+ * -> 'running' | 'missing' (no such run yet) | 'done'. Throws when Forge can't be read (wait).
+ */
+export async function forgePipelineState(forge, owner, name, head) {
+  if (typeof head !== 'string' || !SHA.test(head)) throw new Error('bad head');
+  const all = await forge.getAll(runsPath(owner, name, head), { key: FORGE_SHAPES.runsKey, maxPages: 3 });
+  const ours = all.filter((r) => r?.workflow_id === FORGE_CALLER_FILE && r.commit_sha === head && r.trigger_event === 'pull_request');
+  if (!ours.length) return 'missing';
+  return ours.some((r) => typeof r.status !== 'string' || RUNNING.has(r.status)) ? 'running' : 'done';
+}
 
 function payloadOf(run) {
   const p = run?.event_payload;
@@ -157,7 +193,7 @@ export async function verifyForgeCi(forge, { owner, name, head, pr, trusted, opt
 
     // The runs of that caller for this head, on this pull request.
     let all;
-    try { all = await forge.getAll(`/repos/${owner}/${name}/actions/runs?event=pull_request&head_sha=${head}`, { key: 'workflow_runs', maxPages: 3 }); } catch (err) { throw new Wait(`couldn't read the workflow runs (${String(err.message).slice(0, 80)})`); }
+    try { all = await forge.getAll(runsPath(owner, name, head), { key: FORGE_SHAPES.runsKey, maxPages: 3 }); } catch (err) { throw new Wait(`couldn't read the workflow runs (${String(err.message).slice(0, 80)})`); }
     const runs = [];
     for (const r of all) {
       if (r?.workflow_id !== FORGE_CALLER_FILE || r.commit_sha !== head || r.trigger_event !== 'pull_request') continue;
@@ -173,13 +209,13 @@ export async function verifyForgeCi(forge, { owner, name, head, pr, trusted, opt
     if (runs.some((r) => typeof r.status !== 'string' || RUNNING.has(r.status))) return no('a Strict Dad run for this commit is still going', true);
     runs.sort((a, b) => b.id - a.id); // newest first
     const A = runs[0];
-    if (A.status === 'cancelled') return no(`the newest Strict Dad run (${A.id}) was cancelled: re-run it`, true);
-    if (A.status !== 'success') return no(`the newest Strict Dad run (${A.id}) concluded "${String(A.status).slice(0, 20)}"`);
+    if (A.status === FORGE_SHAPES.cancelled) return no(`the newest Strict Dad run (${A.id}) was cancelled: re-run it`, true);
+    if (A.status !== FORGE_SHAPES.success) return no(`the newest Strict Dad run (${A.id}) concluded "${String(A.status).slice(0, 20)}"`);
 
     let jobs;
-    try { jobs = await forge.getAll(`/repos/${owner}/${name}/actions/runs/${A.id}/jobs`, { key: 'jobs', maxPages: 3 }); } catch (err) { throw new Wait(`couldn't read the jobs of run ${A.id} (${String(err.message).slice(0, 80)})`); }
+    try { jobs = await forge.getAll(`/repos/${owner}/${name}/actions/runs/${A.id}/jobs`, { key: FORGE_SHAPES.jobsKey, maxPages: 3 }); } catch (err) { throw new Wait(`couldn't read the jobs of run ${A.id} (${String(err.message).slice(0, 80)})`); }
     if (!jobs.length) return no(`run ${A.id} has no jobs`);
-    const notOk = jobs.find((j) => j?.status !== 'success');
+    const notOk = jobs.find((j) => j?.status !== FORGE_SHAPES.success);
     if (notOk) return no(`job "${String(notOk?.name).slice(0, 60)}" in run ${A.id} is ${String(notOk?.status).slice(0, 20)}`);
     for (const want of FORGE_REQUIRED_JOBS) {
       const same = jobs.filter((j) => jobMatches(j.name, want));

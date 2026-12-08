@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readGhToken, makeLogger, DEFAULT_GH_USER } from './lib/token.mjs';
 import { createGitHub } from './lib/github.mjs';
-import { loadConfig, normalizeConfig } from './lib/config.mjs';
+import { loadConfig, normalizeConfig, forgeOptedIn } from './lib/config.mjs';
 import { StateStore } from './lib/state.mjs';
 import { createReviewer, defaultFileExists } from './lib/reviewer.mjs';
 import { findClaude, runClaude } from './lib/claude.mjs';
@@ -24,8 +24,9 @@ import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } fro
 import { demoGitHub, demoRunClaude, demoRunCodex, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
 import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
-import { loadOrCreateKey, keyPath, verifyMarker, parseCounts } from './lib/marker.mjs';
-import { Ledger, ledgerKey, sameTuple } from './lib/ledger.mjs';
+import { loadOrCreateKey, keyPath, verifyMarker, parseCounts, forgeDomain } from './lib/marker.mjs';
+import { Ledger, ledgerKey, sameTuple, platformRepo } from './lib/ledger.mjs';
+import { createForge, readForgeToken } from './lib/forge.mjs';
 import { createGitHubStatusReader, actionsDown, showBanner } from './lib/ghstatus.mjs';
 import crypto from 'node:crypto';
 
@@ -74,7 +75,19 @@ function readJson(req, max = 16 * 1024) {
   });
 }
 
-const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
+const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker', 'forge'];
+/**
+ * The signing domain a request asks for (F5-b): none for GitHub; for a Forge PR, `forge` must be
+ * exactly Strict Dad's own forge.url and the repo one Jess switched to Forge.
+ * -> null (GitHub) | the Forge domain | false (refused)
+ */
+export function requestDomain(forge, forgeConf, repo) {
+  if (forge === undefined) return null;
+  if (typeof forge !== 'string' || !forgeConf?.url || forge !== forgeConf.url) return false;
+  const name = String(repo).replace(/^Jessplayz2021\//i, '');
+  if (!forgeOptedIn({ forge: forgeConf }, name)) return false;
+  return forgeDomain(forge) ?? false;
+}
 /**
  * /api/verify for IDM (marker v3, v4 and v5, whatever markerVersion is). Strict request types;
  * `valid` means the marker is authentic and current: the MAC is right, the fields match the request,
@@ -87,21 +100,28 @@ const VERIFY_KEYS = ['repo', 'pr', 'head', 'base', 'marker'];
  * here, never from the ledger's desc). v3 and v4 answers are exactly as before. Whether the tuple
  * is mergeable (verdict, ci, cireason, the routing rule, a sign-off) is IDM's rule. Anything
  * uncertain is { valid: false, reason }. -> { status, body }
+ * Forge (F5-b): a request for a Forge PR carries `forge`, the Forge URL. It must be exactly this
+ * Strict Dad's forge.url, with the repo switched to Forge (else { valid: false, reason:
+ * 'not-on-forge' }). The marker is then checked in Forge's signing domain and against the Forge
+ * ledger key; without `forge`, in GitHub's. A marker from one platform is never valid on the other.
  */
-export function verifyRequest(b, key, ledger) {
+export function verifyRequest(b, key, ledger, forgeConf = null) {
   const bad = { status: 400, body: { valid: false, reason: 'bad-request' } };
   if (!b || typeof b !== 'object' || Array.isArray(b)) return bad;
   if (Object.keys(b).some((k) => !VERIFY_KEYS.includes(k))) return bad;
   if (typeof b.repo !== 'string' || b.repo.length > 200 || !Number.isSafeInteger(b.pr) || b.pr < 1
     || typeof b.head !== 'string' || !/^[0-9a-f]{40}$/.test(b.head) || typeof b.base !== 'string' || !b.base || b.base.length > 255
     || typeof b.marker !== 'string') return bad;
+  if (b.forge !== undefined && typeof b.forge !== 'string') return bad;
   try {
-    const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base });
+    const domain = requestDomain(b.forge, forgeConf, b.repo);
+    if (domain === false) return { status: 200, body: { valid: false, reason: 'not-on-forge' } };
+    const r = verifyMarker(b.marker, key, { repo: b.repo, pr: b.pr, head: b.head, base: b.base, domain });
     if (!r.ok) return { status: 200, body: { valid: false, reason: r.reason } };
     const fields = { verdict: r.verdict, ci: r.ci, cireason: r.cireason, wf: r.wf, basesha: r.basesha, reviewers: r.reviewers, version: r.version, ...(r.version === 5 ? { counts: r.counts, forced: r.forced, perReviewer: parseCounts(r.counts) } : {}) };
     const no = (reason) => ({ status: 200, body: { valid: false, reason, ...fields } });
     if (!ledger) return no('no-ledger');
-    const lk = ledgerKey(r.repo, r.pr, r.head, r.base);
+    const lk = ledgerKey(platformRepo(r.repo, domain), r.pr, r.head, r.base);
     const fin = ledger.final(lk);
     if (!fin) return no('not-in-ledger');
     if (!sameTuple(fin, r)) return no('ledger-mismatch');
@@ -263,12 +283,12 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
     // For IDM: checks a review comment's signed marker so IDM never has to read the key itself.
     // It only ever verifies; there is no way to get a marker signed through this server.
     if (route === 'verify') {
-      const r = verifyRequest(await readJson(req, 128 * 1024), signingKey(), ledger);
+      const r = verifyRequest(await readJson(req, 128 * 1024), signingKey(), ledger, config.forge);
       return send(res, r.status, r.body);
     }
     if (route === 'retry') {
       const b = await readJson(req);
-      const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base });
+      const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base, ...(b.platform !== undefined ? { platform: b.platform } : {}) });
       return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one (a signed result is final: clear it from the ledger first).' });
     }
     // Jess, on this PC: "Review next" moves ONE queued PR to the front of the queue (js-spec-idm#83).
@@ -278,7 +298,7 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
     if (route === 'queue/next') {
       if (req.headers['sec-fetch-site'] !== 'same-origin') return send(res, 403, { error: 'Review next only works from the Strict Dad page on this PC.' });
       const b = await readJson(req);
-      const r = reviewer.reviewNext({ name: b.repo, number: b.number, head: b.head, base: b.base }, { who: 'local page' });
+      const r = reviewer.reviewNext({ name: b.repo, number: b.number, head: b.head, base: b.base, ...(b.platform !== undefined ? { platform: b.platform } : {}) }, { who: 'local page' });
       if (r.ok) return send(res, 200, { ok: true, moved: r.moved });
       const why = { 'bad-request': [400, 'Bad request.'], running: [409, 'That one is already being reviewed.'], 'not-queued': [404, 'That one isn\'t in the queue.'], 'audit-failed': [500, 'The audit log couldn\'t be written, so nothing moved.'] }[r.reason] ?? [400, 'Couldn\'t move that one.'];
       return send(res, why[0], { error: why[1] });
@@ -289,7 +309,10 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
     if (route === 'ledger/token' || route === 'ledger/clear') {
       const b = await readJson(req);
       if (!ledger || typeof b.repo !== 'string' || !Number.isSafeInteger(b.pr) || typeof b.head !== 'string' || !/^[0-9a-f]{40}$/.test(b.head) || typeof b.base !== 'string') return send(res, 400, { error: 'Bad request.' });
-      const lk = ledgerKey(`Jessplayz2021/${b.repo.replace(/^Jessplayz2021\//i, '')}`, b.pr, b.head, b.base);
+      // platform (F5-b): 'forge' picks the Forge ledger key; anything but 'forge' or 'github' is refused.
+      const domain = b.platform === 'forge' ? requestDomain(config.forge?.url ?? '', config.forge, b.repo) : b.platform === undefined || b.platform === 'github' ? null : false;
+      if (domain === false) return send(res, 400, { error: 'Bad request.' });
+      const lk = ledgerKey(platformRepo(`Jessplayz2021/${b.repo.replace(/^Jessplayz2021\//i, '')}`, domain), b.pr, b.head, b.base);
       if (route === 'ledger/token') {
         if (req.headers['sec-fetch-site'] !== 'same-origin') return send(res, 403, { error: 'Clear tokens are only given to the Strict Dad page itself.' });
         if (!ledger.has(lk)) return send(res, 404, { error: 'Nothing in the ledger for that.' });
@@ -327,7 +350,11 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   let key = null;
   let ledger;
   let githubStatus = null; // the hub's GitHub status light; none in the demo (always unknown)
-  const log = baseLog ?? makeLogger(() => [...(auth?.secrets() ?? []), ...(key ? [key.toString('hex')] : [])]);
+  // Forge (F5-b): the jsspec-strict-dad account's client and token, only when Jess set Forge up.
+  let forgeClient = null;
+  let forgeToken = null;
+  let forgeProblem = null;
+  const log = baseLog ?? makeLogger(() => [...(auth?.secrets() ?? []), ...(key ? [key.toString('hex')] : []), ...(forgeToken ? [forgeToken] : [])]);
   if (demo) {
     key = crypto.randomBytes(32); // demo only, never saved
     ledger = new Ledger(null);
@@ -360,6 +387,15 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     const gs = createGitHubStatusReader();
     if (gs.problem) log.warn(`  ${gs.problem}`);
     githubStatus = gs.read;
+    if (config.forge.url) {
+      const t = readForgeToken(config.forge.tokenFile);
+      if (t.error) forgeProblem = t.error;
+      else {
+        forgeToken = t.token;
+        try { forgeClient = createForge({ baseUrl: config.forge.url, token: t.token }); } catch (err) { forgeProblem = err.message; }
+      }
+      if (forgeProblem) log.warn(`  Forge: ${forgeProblem} Forge PRs aren't reviewed until that is fixed.`);
+    }
     reviewer = createReviewer({
       config, state: new StateStore(path.join(ROOT, 'data', 'state.json')), ledger, log,
       deps: {
@@ -379,6 +415,9 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
         checkout: (opts) => checkoutCommit(opts),
         fileExists: defaultFileExists,
         githubStatus,
+        forge: () => forgeClient,
+        forgeToken: () => forgeToken,
+        forgeProblem: () => forgeProblem,
       },
     });
   }
@@ -402,6 +441,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   log.info(`  GitHub:      ${a.state === 'ok' ? `signed in as ${a.login}` : a.message}`);
   log.info(`  Reviews:     ${config.dailyCap} a day at most, ${config.concurrency === 1 ? 'one at a time' : `up to ${config.concurrency} at a time`}, diffs up to ${config.maxDiffKB} KB`);
   log.info(`  Reviewers:   ${reviewersInfo(config).line}`);
+  if (config.forge.url) log.info(`  Forge:       ${forgeClient ? `${config.forge.url}, ${config.forge.repos.length} repo(s)${config.forge.postStatus ? ', statuses on' : ''}` : forgeProblem}`);
   log.info(`  ${remoteBanner(PORT, remote)}\n`);
   if (open) openBrowser(PORT);
   return { server, reviewer, auth, close: () => { reviewer.stop(); return new Promise((r) => server.close(r)); } };

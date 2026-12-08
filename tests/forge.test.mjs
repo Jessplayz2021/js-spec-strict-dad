@@ -180,7 +180,7 @@ test('checks/forge-ci.mjs stands alone: no imports at all (IDM vendors it)', () 
 });
 
 test('the opt-in: off by default, all-or-nothing, and only for repos Jess listed', () => {
-  assert.deepEqual(normalizeConfig({}).forge, { url: '', repos: [], tokenFile: '' });
+  assert.deepEqual(normalizeConfig({}).forge, { url: '', repos: [], tokenFile: '', postStatus: false });
   // An absolute path on whatever system runs the tests: CI is Linux, where a C:\ path isn't absolute.
   const on = normalizeConfig({ forge: { url: 'http://127.0.0.1:4210', repos: [NAME], tokenFile: path.join(ROOT, 'forge.token') } });
   assert.equal(on.forge.url, 'http://127.0.0.1:4210');
@@ -194,7 +194,7 @@ test('the opt-in: off by default, all-or-nothing, and only for repos Jess listed
     { url: 'http://127.0.0.1:4210', repos: [NAME] }, [], 'on',
   ]) {
     const n = normalizeForge(forge);
-    assert.deepEqual(n.forge, { url: '', repos: [], tokenFile: '' }, JSON.stringify(forge));
+    assert.deepEqual(n.forge, { url: '', repos: [], tokenFile: '', postStatus: false }, JSON.stringify(forge));
     assert.match(n.warning, /Forge is off/);
     assert.equal(forgeOptedIn(normalizeConfig({ forge }), NAME), false);
   }
@@ -252,10 +252,11 @@ test('client: lists page through Forgejo\'s page/limit and refuse to be partial'
   const full = Array.from({ length: PAGE_LIMIT }, (_, i) => ({ i }));
   const f = fakeFetch((url) => {
     const page = Number(new URL(url).searchParams.get('page'));
-    return { body: { workflow_runs: page < 3 ? full : [{ i: 'last' }] } };
+    // F5-b: with no total from Forge, the list ends only at an empty page.
+    return { body: { workflow_runs: page < 3 ? full : page === 3 ? [{ i: 'last' }] : [] } };
   });
   const forge = createForge({ baseUrl: DEAD, token: FORGE_TOKEN, fetchImpl: f.fetchImpl });
-  const all = await forge.getAll('/repos/o/n/actions/runs?event=pull_request', { key: 'workflow_runs', maxPages: 3 });
+  const all = await forge.getAll('/repos/o/n/actions/runs?event=pull_request', { key: 'workflow_runs', maxPages: 4 });
   assert.equal(all.length, PAGE_LIMIT * 2 + 1);
   assert.match(f.seen[0].url, /\?event=pull_request&page=1&limit=50$/);
   await assert.rejects(forge.getAll('/repos/o/n/actions/runs', { key: 'workflow_runs', maxPages: 2 }), (e) => e.tooManyPages === true);

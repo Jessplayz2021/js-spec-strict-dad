@@ -21,10 +21,18 @@ const ago = (t) => {
   return new Date(t).toLocaleDateString();
 };
 const short = (sha) => String(sha ?? '').slice(0, 7);
-const prLink = (repo, number) => {
+// Forge (F5-b): the Forge on this PC, from the server's state (null while Forge is off).
+let forgeUrl = null;
+/** A PR link that says which platform the PR is on: Forge PRs are marked "(Forge)". */
+const prLink = (repo, number, platform = 'github') => {
+  if (platform === 'forge') {
+    const text = `${repo} #${number} (Forge)`;
+    return forgeUrl ? el('a', { href: `${forgeUrl}/Jessplayz2021/${encodeURIComponent(repo)}/pulls/${Number(number)}`, target: '_blank', rel: 'noopener noreferrer', text }) : el('span', { text });
+  }
   const a = el('a', { href: `https://github.com/Jessplayz2021/${encodeURIComponent(repo)}/pull/${Number(number)}`, target: '_blank', rel: 'noopener noreferrer', text: `${repo} #${number}` });
   return a;
 };
+const platformOf = (x) => (x?.platform === 'forge' ? 'forge' : 'github');
 
 async function post(path, body) {
   const res = await fetch(path, { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
@@ -35,6 +43,7 @@ let paused = false;
 
 function render(s) {
   paused = s.paused;
+  forgeUrl = typeof s.forge?.url === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(s.forge.url) ? s.forge.url : null;
   $('#sub').textContent = `${s.demo ? 'Demo mode: made-up PRs, nothing is sent to GitHub. ' : ''}Reviews every new PR commit in your js-spec-* repos with read-only Claude Code, ${(s.concurrency ?? 1) > 1 ? `up to ${s.concurrency} at a time (each one its own review)` : 'one at a time'}.`;
   $('#today').textContent = `${s.reviewsToday} / ${s.dailyCap}`;
   const active = s.runningAll ?? (s.running ? [s.running] : []);
@@ -49,7 +58,7 @@ function render(s) {
 
   const run = $('#running');
   run.replaceChildren();
-  active.forEach((r, i) => run.append(...(i ? [el('br')] : []), prLink(r.repo, r.number), ` at ${short(r.sha)}: ${r.step} (started ${ago(r.startedAt)})${r.agent ? ' - agent PR' : ''}`));
+  active.forEach((r, i) => run.append(...(i ? [el('br')] : []), prLink(r.repo, r.number, platformOf(r)), ` at ${short(r.sha)}: ${r.step} (started ${ago(r.startedAt)})${r.agent ? ' - agent PR' : ''}`));
   if (!active.length) run.textContent = s.paused ? 'Paused.' : s.capped ? `Daily cap reached (${s.dailyCap}). The queue waits until tomorrow.` : 'Nothing.';
 
   const q = $('#queue');
@@ -58,8 +67,8 @@ function render(s) {
   s.queue.forEach((j, i) => {
     // "Review next": order only (the server keeps the concurrency limit and the caps). PC only.
     const next = i > 0 ? el('button', { type: 'button', class: 'small-btn', text: 'Review next' }) : '';
-    if (next) next.addEventListener('click', async () => { next.disabled = true; await post('/api/queue/next', { repo: j.repo, number: j.number, head: j.sha, base: j.base }); refresh(); });
-    q.append(el('li', {}, prLink(j.repo, j.number), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''} `, next));
+    if (next) next.addEventListener('click', async () => { next.disabled = true; await post('/api/queue/next', { repo: j.repo, number: j.number, head: j.sha, base: j.base, platform: platformOf(j) }); refresh(); });
+    q.append(el('li', {}, prLink(j.repo, j.number, platformOf(j)), ` ${short(j.sha)} ${j.title ? `- ${j.title}` : ''}${j.agent ? ' (agent)' : ''} `, next));
   });
   for (const w of s.waiting ?? []) {
     const [repo, num, head] = String(w.key).split('|');
@@ -76,21 +85,21 @@ function render(s) {
     const link = r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Review' }) : '';
     // Retry only makes sense after an error: a signed pass or fail is final (the server refuses).
     const retry = r.state === 'error' ? el('button', { type: 'button', class: 'small-btn', text: 'Retry' }) : '';
-    if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base }); refresh(); });
+    if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base, platform: platformOf(r) }); refresh(); });
     // Clearing a signed result (so the commit is reviewed again) needs a one-time token from the server.
     const clear = r.verdict && r.base ? el('button', { type: 'button', class: 'small-btn', text: 'Clear' }) : '';
     if (clear) {
       clear.addEventListener('click', async () => {
         if (!window.confirm(`Forget Strict Dad's signed ${r.state} for ${r.repo} #${r.number} at ${short(r.sha)} and review it again? This is logged.`)) return;
         clear.disabled = true;
-        const ids = { repo: r.repo, pr: r.number, head: r.sha, base: r.base };
+        const ids = { repo: r.repo, pr: r.number, head: r.sha, base: r.base, platform: platformOf(r) };
         const t = await fetch('/api/ledger/token', { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(ids) });
         if (t.ok) await post('/api/ledger/clear', { ...ids, token: (await t.json()).token });
         refresh();
       });
     }
     body.append(el('tr', {},
-      el('td', {}, prLink(r.repo, r.number)),
+      el('td', {}, prLink(r.repo, r.number, platformOf(r))),
       el('td', { class: 'mono', text: short(r.sha) }),
       el('td', {}, result),
       el('td', { text: counts }),
@@ -98,7 +107,8 @@ function render(s) {
       el('td', {}, link, ' ', retry, ' ', clear)));
   }
   const p = s.lastPoll;
-  $('#poll-line').textContent = p ? (p.error ? `Last check ${ago(p.at)}: ${p.error}` : `Last check ${ago(p.at)}: ${p.repos} repos, ${p.prs} open PRs. Checks every ${s.pollSeconds}s.`) : 'Not checked GitHub yet.';
+  const fg = p?.forge ? (p.forge.error ? ` Forge: ${p.forge.error}` : ` Forge: ${p.forge.repos} repos, ${p.forge.prs} open PRs.`) : '';
+  $('#poll-line').textContent = p ? `${p.error ? `Last check ${ago(p.at)}: ${p.error}` : `Last check ${ago(p.at)}: ${p.repos} repos, ${p.prs} open PRs. Checks every ${s.pollSeconds}s.`}${fg}` : 'Not checked GitHub yet.';
 }
 
 async function refresh() {
