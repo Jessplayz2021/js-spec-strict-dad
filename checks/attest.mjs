@@ -14,7 +14,8 @@
 //                job_workflow_ref exactly .../js-spec-strict-dad/.github/workflows/strict-dad.yml
 //                at a job_workflow_sha on the trusted list.
 //     ok:        authentic AND bound to this PR: repository, event_name, ref refs/pull/<N>/merge,
-//                base_ref, head_ref, run_id, runner_environment.
+//                base_ref, head_ref, run_id, runner_environment (github-hosted; or self-hosted, only
+//                when GitHub also signed repository_visibility "private": the CI box).
 //   bindMergeCommit({ commit, head, isAncestorOrEqual })  -> the token's `sha` (the merge commit)
 //     must have parents [ancestor-or-equal of the current base head, H].
 //   createJwksCache({ fetchJson })  keys by kid (24 h), one refetch per unknown kid (at most once a
@@ -147,6 +148,9 @@ function publicKeyFrom(jwk) {
 
 const toMs = (v) => (typeof v === 'number' ? v : Date.parse(v ?? ''));
 
+/** Signed claims say: a self-hosted runner, for a private repository (the CI box). Exact values only. */
+export const selfHostedPrivate = (c) => c?.runner_environment === 'self-hosted' && c?.repository_visibility === 'private';
+
 /** A plain "owner/repo" GitHub name (no `..`, no extra slashes). */
 const REPO_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 export const isRepoName = (s) => typeof s === 'string' && REPO_NAME.test(s) && !s.includes('..');
@@ -241,7 +245,11 @@ export async function verifyAttestation(token, { jwks, now = Date.now(), expect,
     if (c.base_ref !== expect.baseRef) return no('base_ref differs');
     if (c.head_ref !== expect.headRef) return no('head_ref differs');
     if (String(c.run_id) !== String(expect.runId)) return no('run_id differs');
-    if (c.runner_environment !== undefined && c.runner_environment !== 'github-hosted') return no('not a GitHub-hosted runner');
+    // The CI box (js-spec-hub tools/ci-runner): a PRIVATE repo's Strict Dad jobs may run on Jess's
+    // own self-hosted runners. GitHub signs repository_visibility too, so only a private repo's
+    // token may say self-hosted; a public or internal repo's must still say github-hosted. Which
+    // runner ran each job is checked against the box's exact runners in lib/ci.mjs (ciBoxRunner).
+    if (c.runner_environment !== undefined && c.runner_environment !== 'github-hosted' && !selfHostedPrivate(c)) return no('not a GitHub-hosted runner');
     if (typeof c.sha !== 'string' || !SHA.test(c.sha)) return no('no merge commit sha');
     return { ok: true, authentic: true, claims, reason: '' };
   } catch (err) {
