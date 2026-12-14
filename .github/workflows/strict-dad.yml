@@ -57,7 +57,7 @@ jobs:
   start:
     name: Mark pending
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","jsspec-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       statuses: write
@@ -77,7 +77,7 @@ jobs:
   tests:
     name: Tests
     needs: start
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","jsspec-ci-pr"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     # This job runs code from the pull request (npm test), so its token can only read.
     permissions:
@@ -233,7 +233,7 @@ jobs:
     name: Attest
     needs: [tests, security]
     if: ${{ needs.tests.result == 'success' && needs.security.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","jsspec-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       id-token: write
@@ -260,7 +260,7 @@ jobs:
   security:
     name: Security
     needs: start
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","jsspec-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     # Reads the code. Never runs code from the PR.
     permissions:
@@ -1173,7 +1173,7 @@ jobs:
     needs: [start, tests, security]
     # Runs after a failure too, but not when a newer push cancelled this run (the newer run reports).
     if: ${{ !cancelled() && needs.start.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","jsspec-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       statuses: write
