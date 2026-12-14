@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { verifyAttestation, createJwksCache, decodeJwt, bindMergeCommit, readZipEntry, isPipelineRef, isAttestingPipeline, fetchGithubJwks, ISSUER, AUDIENCE } from '../checks/attest.mjs';
+import { verifyAttestation, selfHostedPrivate, createJwksCache, decodeJwt, bindMergeCommit, readZipEntry, isPipelineRef, isAttestingPipeline, fetchGithubJwks, ISSUER, AUDIENCE } from '../checks/attest.mjs';
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -151,6 +151,26 @@ test('every binding claim wrong, one at a time', async () => {
   const otherPr = await verify(sign(claims({ ref: 'refs/pull/6/merge' })));
   assert.equal(otherPr.otherPr, 6, 'a valid attestation for another PR is reported as such');
   assert.equal((await verify(sign(claims({ runner_environment: undefined })))).ok, true, 'runner_environment is optional');
+});
+
+test('the CI box: self-hosted is accepted only with the signed claim repository_visibility "private"', async () => {
+  const ok = await verify(sign(claims({ runner_environment: 'self-hosted', repository_visibility: 'private' })));
+  assert.equal(ok.ok, true, ok.reason);
+  assert.equal(ok.claims.repository_visibility, 'private');
+  for (const vis of [undefined, 'public', 'internal', 'Private', ' private', ['private'], true]) {
+    const r = await verify(sign(claims({ runner_environment: 'self-hosted', repository_visibility: vis })));
+    assert.equal(r.ok, false, JSON.stringify(vis));
+    assert.equal(r.reason, 'not a GitHub-hosted runner', JSON.stringify(vis));
+  }
+  for (const env of ['Self-Hosted', 'self-hosted ', 'other', '']) {
+    const r = await verify(sign(claims({ runner_environment: env, repository_visibility: 'private' })));
+    assert.equal(r.reason, 'not a GitHub-hosted runner', env);
+  }
+  assert.equal(selfHostedPrivate({ runner_environment: 'self-hosted', repository_visibility: 'private' }), true);
+  assert.equal(selfHostedPrivate(null), false);
+  assert.equal((await verify(sign(claims({ repository_visibility: 'public' })))).ok, true, 'hosted public repos as before');
+  // Unsigned claims still count for nothing: the same claims signed by another key fail.
+  assert.equal((await verify(sign(claims({ runner_environment: 'self-hosted', repository_visibility: 'private' }), { key: other.privateKey }))).ok, false);
 });
 
 test('malformed tokens fail closed', async () => {

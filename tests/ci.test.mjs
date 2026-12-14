@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, hostedRunner, REQUIRED_JOBS, ALL_PRS_PAGES } from '../lib/ci.mjs';
+import { verifyCi, pipelineState, otherPrsWithHead, baseSetAt, hostedRunner, ciBoxRunner, CI_BOX_RUNNERS, REQUIRED_JOBS, ALL_PRS_PAGES } from '../lib/ci.mjs';
 import { createGitHub, createSearchGate } from '../lib/github.mjs';
 import { createJwksCache } from '../checks/attest.mjs';
 import { demoJwks, signAttestation, zipOne, attestationClaims, hostedJob, DEMO_PIPELINE_YAML } from '../lib/demo.mjs';
@@ -539,4 +539,85 @@ test('#80: a limited search is temporary in verifyCi (never a verdict), and the 
   const c = restWorld({ gate });
   assert.deepEqual(await otherPrsWithHead(c.gh, 'js-spec-hub', H, PRN), []);
   assert.equal((await check(viaRest(c.gh))).pass, true);
+});
+
+// ---------- the CI box (private repos only) ----------
+
+/** A job exactly as the CI box runs it: repo runner group Default, self-hosted + the box label. */
+const boxJob = (n, over = {}) => {
+  const want = `strict-dad / ${n}`;
+  const box = CI_BOX_RUNNERS[want];
+  return hostedJob(want, { runner_group_name: 'Default', runner_group_id: 1, runner_name: box.name, labels: ['self-hosted', box.label], ...over });
+};
+const boxJobs = () => ['Tests', 'Security', 'Attest'].map((n) => boxJob(n));
+const PRIVATE = { runner_environment: 'self-hosted', repository_visibility: 'private' };
+const onBox = ({ jobsBy = { 7: boxJobs() }, claims = PRIVATE } = {}) => { const r = run(); return client({ runs: [r], jobsBy, artifacts: { 7: att(r, claims) } }); };
+
+test('CI box: a private repo whose Tests, Security and Attest ran on its own box runners passes', async () => {
+  assert.deepEqual(CI_BOX_RUNNERS['strict-dad / Tests'], { label: 'jsspec-ci-pr', name: 'jsspec-ci-pr' });
+  assert.deepEqual(CI_BOX_RUNNERS['strict-dad / Security'], { label: 'jsspec-ci', name: 'jsspec-ci-trusted' });
+  assert.deepEqual(CI_BOX_RUNNERS['strict-dad / Attest'], { label: 'jsspec-ci', name: 'jsspec-ci-trusted' });
+  const r = await check(onBox());
+  assert.equal(r.pass, true, r.reason);
+  assert.equal(r.wf, WF);
+  // Labels in either order are the same runs-on.
+  const flipped = boxJobs().map((j) => ({ ...j, labels: [...j.labels].reverse() }));
+  assert.equal((await check(onBox({ jobsBy: { 7: flipped } }))).pass, true);
+  // A private repo may still mix in GitHub-hosted jobs (say while a runner is being registered).
+  assert.equal((await check(onBox({ jobsBy: { 7: [boxJob('Tests'), ...jobs('Security', 'Attest')] } }))).pass, true);
+  // Hosted jobs in a private repo, as before.
+  assert.equal((await check(onBox({ jobsBy: { 7: jobs() }, claims: { repository_visibility: 'private' } }))).pass, true);
+});
+
+test('CI box: a public (or internal, or unsaid) repo on the same runners is refused exactly as before', async () => {
+  for (const vis of ['public', 'internal', undefined, 'PRIVATE', 'private ']) {
+    // The attestation itself refuses self-hosted unless the repo is private...
+    let r = await check(onBox({ claims: { runner_environment: 'self-hosted', repository_visibility: vis } }));
+    assert.equal(r.pass, false, String(vis));
+    assert.match(r.reason, /not a GitHub-hosted runner/, String(vis));
+    // ...and with a hosted Attest, a box job for Tests is still a self-hosted job.
+    r = await check(onBox({ jobsBy: { 7: [boxJob('Tests'), ...jobs('Security', 'Attest')] }, claims: { repository_visibility: vis } }));
+    assert.equal(r.pass, false, String(vis));
+    assert.equal(r.temporary, false);
+    assert.match(r.reason, /"strict-dad \/ Tests" in run 7 ran on a self-hosted runner/, String(vis));
+  }
+});
+
+test('CI box: anything but the exact runner for that job is refused, even for a private repo', async () => {
+  const cases = {
+    'Tests on the trusted runner': [boxJob('Tests', { runner_name: 'jsspec-ci-trusted', labels: ['self-hosted', 'jsspec-ci'] }), boxJob('Security'), boxJob('Attest')],
+    'Tests with the trusted label': [boxJob('Tests', { labels: ['self-hosted', 'jsspec-ci'] }), boxJob('Security'), boxJob('Attest')],
+    'Security on the PR runner': [boxJob('Tests'), boxJob('Security', { runner_name: 'jsspec-ci-pr', labels: ['self-hosted', 'jsspec-ci-pr'] }), boxJob('Attest')],
+    'Attest with the PR label': [boxJob('Tests'), boxJob('Security'), boxJob('Attest', { labels: ['self-hosted', 'jsspec-ci-pr'] })],
+    'an extra label': [boxJob('Tests', { labels: ['self-hosted', 'jsspec-ci-pr', 'linux'] }), boxJob('Security'), boxJob('Attest')],
+    'no self-hosted label': [boxJob('Tests', { labels: ['jsspec-ci-pr', 'jsspec-ci-pr'] }), boxJob('Security'), boxJob('Attest')],
+    'the box label only': [boxJob('Security', { labels: ['jsspec-ci'] }), boxJob('Tests'), boxJob('Attest')],
+    'a label in other case': [boxJob('Security', { labels: ['self-hosted', 'JSSPEC-CI'] }), boxJob('Tests'), boxJob('Attest')],
+    'another runner name': [boxJob('Tests', { runner_name: 'attacker-box' }), boxJob('Security'), boxJob('Attest')],
+    'no runner name': [boxJob('Attest', { runner_name: undefined }), boxJob('Tests'), boxJob('Security')],
+    'another runner group': [boxJob('Security', { runner_group_name: 'Box' }), boxJob('Tests'), boxJob('Attest')],
+    'the hosted group name with box labels': [boxJob('Tests', { runner_group_name: 'GitHub Actions', runner_group_id: 0 }), boxJob('Security'), boxJob('Attest')],
+  };
+  for (const [what, list] of Object.entries(cases)) {
+    const r = await check(onBox({ jobsBy: { 7: list } }));
+    assert.equal(r.pass, false, what);
+    assert.equal(r.temporary, false, what);
+    assert.match(r.reason, /ran on a self-hosted runner/, what);
+  }
+  // A job with no runner group at all still waits (GitHub didn't say), box or not.
+  const r = await check(onBox({ jobsBy: { 7: [boxJob('Tests', { runner_group_name: null, labels: ['ubuntu-latest'] }), boxJob('Security'), boxJob('Attest')] } }));
+  assert.equal(r.temporary, true);
+  assert.match(r.reason, /didn't say which runner/);
+});
+
+test('CI box: ciBoxRunner only knows the three required jobs and only exact shapes', () => {
+  for (const n of ['Tests', 'Security', 'Attest']) assert.equal(ciBoxRunner(boxJob(n), `strict-dad / ${n}`), true, n);
+  assert.equal(ciBoxRunner(boxJob('Tests'), 'strict-dad / Security'), false, 'checked against the job it claims to be');
+  assert.equal(ciBoxRunner({ ...boxJob('Security'), name: 'strict-dad / Report' }, 'strict-dad / Report'), false);
+  assert.equal(ciBoxRunner(null, 'strict-dad / Tests'), false);
+  assert.equal(ciBoxRunner({ ...boxJob('Tests'), labels: 'self-hosted,jsspec-ci-pr' }, 'strict-dad / Tests'), false);
+  assert.equal(ciBoxRunner({ ...boxJob('Tests'), labels: ['self-hosted', 7] }, 'strict-dad / Tests'), false);
+  assert.equal(ciBoxRunner(boxJob('Tests'), 'toString'), false);
+  assert.equal(hostedRunner(boxJob('Tests')), false, 'the hosted rule itself is unchanged');
+  assert.ok(Object.isFrozen(CI_BOX_RUNNERS) && Object.isFrozen(CI_BOX_RUNNERS['strict-dad / Tests']));
 });
