@@ -98,13 +98,15 @@ function render(s) {
         refresh();
       });
     }
+    const ask = chatReady && r.sha ? el('button', { type: 'button', class: 'small-btn', text: 'Ask' }) : '';
+    if (ask) { ask.setAttribute('aria-label', `Ask Strict Dad about ${r.repo} #${r.number}`); ask.addEventListener('click', () => askAbout(r)); }
     body.append(el('tr', {},
       el('td', {}, prLink(r.repo, r.number, platformOf(r))),
       el('td', { class: 'mono', text: short(r.sha) }),
       el('td', {}, result),
       el('td', { text: counts }),
       el('td', { text: ago(r.at) }),
-      el('td', {}, link, ' ', retry, ' ', clear)));
+      el('td', { class: 'row-actions' }, ask, ' ', link, ' ', retry, ' ', clear)));
   }
   const p = s.lastPoll;
   const fg = p?.forge ? (p.forge.error ? ` Forge: ${p.forge.error}` : ` Forge: ${p.forge.repos} repos, ${p.forge.prs} open PRs.`) : '';
@@ -120,5 +122,108 @@ async function refresh() {
 
 $('#poll').addEventListener('click', async () => { await post('/api/poll'); setTimeout(refresh, 800); });
 $('#pause').addEventListener('click', async () => { await post(paused ? '/api/resume' : '/api/pause'); refresh(); });
-refresh();
+
+// ---------- the chat (lib/chat.mjs): it answers questions and changes nothing ----------
+
+let chatReady = false; // can this browser send? (the PC only)
+let about = null; // the result the next question is about
+let thinking = false;
+let shown = '';
+let chatTimer = null;
+
+const IDEAS_ABOUT = ['What\'s wrong with it?', 'What do I fix first?', 'How serious is it?'];
+const IDEAS = ['What needs my attention?', 'Why is something waiting?'];
+
+function drawIdeas() {
+  const box = $('#chat-ideas');
+  box.replaceChildren();
+  if (!chatReady || thinking) return;
+  for (const text of about ? IDEAS_ABOUT : IDEAS) {
+    const b = el('button', { type: 'button', class: 'idea', text });
+    b.addEventListener('click', () => sendChat(text));
+    box.append(b);
+  }
+}
+
+function setAbout(r) {
+  about = r ? { repo: r.repo, number: r.number, sha: r.sha, platform: platformOf(r) } : null;
+  $('#chat-about').hidden = !about;
+  $('#chat-about-text').textContent = about ? `About ${about.repo} #${about.number} at ${short(about.sha)}` : '';
+  drawIdeas();
+}
+
+function askAbout(r) {
+  setAbout(r);
+  $('#chat').scrollIntoView({ block: 'nearest' });
+  $('#chat-text').focus({ preventScroll: true });
+}
+
+function renderChat(c) {
+  const ready = c.canSend === true && c.cap > 0;
+  const changed = ready !== chatReady || c.thinking !== thinking;
+  chatReady = ready;
+  thinking = c.thinking;
+  $('#chat-text').disabled = !ready;
+  $('#chat-send').disabled = !ready || thinking;
+  $('#chat-clear').hidden = !ready || !c.messages.length;
+  $('#chat-clear').disabled = thinking;
+  if (!ready) $('#chat-note').textContent = c.cap > 0 ? 'You can read the chat here. To ask something, open Strict Dad on your PC.' : 'The chat is turned off (chatDailyCap is 0 in config.json).';
+  if (changed) drawIdeas();
+  const key = JSON.stringify([c.messages.map((m) => m.id), c.thinking]);
+  if (key === shown) return;
+  shown = key;
+  const log = $('#chat-log');
+  log.replaceChildren();
+  if (!c.messages.length) log.append(el('p', { class: 'chat-empty muted', text: 'Sit down. Which one are we talking about? Press "Ask" next to a verdict, or just say what\'s on your mind.' }));
+  for (const m of c.messages) {
+    const who = m.who === 'jess' ? 'You' : 'Strict Dad';
+    const box = el('div', { class: `msg ${m.who}` }, el('p', { class: 'msg-who', text: m.about ? `${who}, about ${m.about.repo} #${m.about.number}` : who }), el('p', { class: 'msg-text', text: m.text }));
+    log.append(box);
+  }
+  if (c.thinking) log.append(el('div', { class: 'msg dad' }, el('p', { class: 'msg-who', text: 'Strict Dad' }), el('p', { class: 'msg-text muted', text: 'Reading it again. Slowly.' })));
+  log.scrollTop = log.scrollHeight;
+}
+
+async function refreshChat() {
+  clearTimeout(chatTimer);
+  try {
+    const res = await fetch('/api/chat');
+    if (res.ok) renderChat(await res.json());
+  } catch { /* the line at the top already says he isn't answering */ }
+  chatTimer = setTimeout(refreshChat, thinking ? 1000 : 5000);
+}
+
+async function chatPost(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? 'That didn\'t send.');
+}
+
+function fitBox() {
+  const t = $('#chat-text');
+  t.style.height = 'auto';
+  t.style.height = `${Math.min(t.scrollHeight + 2, 160)}px`;
+}
+
+async function sendChat(text) {
+  if (!chatReady || thinking || !text.trim()) return;
+  $('#chat-send').disabled = true;
+  $('#chat-note').textContent = '';
+  try {
+    await chatPost('/api/chat/send', { text, ...(about ? { about } : {}) });
+    if ($('#chat-text').value === text) { $('#chat-text').value = ''; fitBox(); }
+  } catch (err) { $('#chat-note').textContent = err.message; }
+  await refreshChat();
+}
+
+$('#chat-form').addEventListener('submit', (e) => { e.preventDefault(); sendChat($('#chat-text').value); });
+$('#chat-text').addEventListener('input', fitBox);
+$('#chat-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat($('#chat-text').value); } });
+$('#chat-about-off').addEventListener('click', () => { setAbout(null); $('#chat-text').focus(); });
+$('#chat-clear').addEventListener('click', async () => {
+  if (!window.confirm('Clear this chat? It only removes the messages, no verdicts.')) return;
+  try { await chatPost('/api/chat/clear', {}); $('#chat-note').textContent = ''; } catch (err) { $('#chat-note').textContent = err.message; }
+  refreshChat();
+});
+
+refreshChat().then(refresh);
 setInterval(refresh, 3000);

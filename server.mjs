@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readGhToken, makeLogger, DEFAULT_GH_USER } from './lib/token.mjs';
+import { readGhToken, makeLogger, redact, DEFAULT_GH_USER } from './lib/token.mjs';
 import { createGitHub } from './lib/github.mjs';
 import { loadConfig, normalizeConfig, forgeOptedIn } from './lib/config.mjs';
 import { StateStore } from './lib/state.mjs';
@@ -21,12 +21,13 @@ import { findClaude, runClaude } from './lib/claude.mjs';
 import { findCodex, runCodex, codexEnv, checkCodexHome } from './lib/codex.mjs';
 import { checkoutCommit, basicHeader } from './lib/checkout.mjs';
 import { loadRemote, remoteGate, remoteBanner, PRIVATE_MESSAGE, REMOTE_OFF } from './lib/remote.mjs';
-import { demoGitHub, demoRunClaude, demoRunCodex, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
+import { demoGitHub, demoRunClaude, demoRunChat, demoRunCodex, demoCheckout, DEMO_WORKFLOW_SHA, demoJwks } from './lib/demo.mjs';
 import { createJwksCache } from './checks/attest.mjs';
 import { readTrustedShas, trustedPipelinePath } from './lib/trust.mjs';
 import { loadOrCreateKey, keyPath, verifyMarker, parseCounts, forgeDomain } from './lib/marker.mjs';
 import { Ledger, ledgerKey, sameTuple, platformRepo } from './lib/ledger.mjs';
 import { createForge, readForgeToken } from './lib/forge.mjs';
+import { createChat } from './lib/chat.mjs';
 import { createGitHubStatusReader, actionsDown, showBanner } from './lib/ghstatus.mjs';
 import crypto from 'node:crypto';
 
@@ -205,7 +206,7 @@ export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => rea
 
 export const CLEAR_TOKEN_MS = 120_000;
 
-export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false, githubStatus = null }) {
+export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false, githubStatus = null, chat = null }) {
   const clearTokens = new Map(); // one-time ledger-clear tokens: token -> { key, exp }
   const server = http.createServer(async (req, res) => {
     try {
@@ -271,6 +272,8 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const github = await githubView();
       return send(res, 200, { app: APP, version: VERSION, demo, auth: auth.status(), claude: claudeInfo(), config: { dailyCap: config.dailyCap, perRepoDailyCap: config.perRepoDailyCap, concurrency: config.concurrency, maxDiffKB: config.maxDiffKB, timeoutMinutes: config.timeoutMinutes, pollSeconds: config.pollSeconds, outageWaitHours: config.outageWaitHours, repos: config.repos }, github, ...reviewer.snapshot() });
     }
+    // The chat (lib/chat.mjs): readable wherever the page is, writable only on this PC (below).
+    if (route === 'chat' && method === 'GET') return chat ? send(res, 200, { ...chat.view(), canSend: !gate.remote }) : send(res, 404, { error: 'Not found.' });
     if (method !== 'POST') return send(res, 404, { error: 'Not found.' });
     // Actions: this PC only (not the phone), and only from our own page (custom header, which a
     // browser won't send cross-site without a preflight we never approve).
@@ -290,6 +293,15 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       const b = await readJson(req);
       const ok = reviewer.retry({ name: b.repo, number: b.number, head: b.head, base: b.base, ...(b.platform !== undefined ? { platform: b.platform } : {}) });
       return send(res, ok ? 200 : 400, ok ? { ok: true } : { error: 'Couldn\'t queue that one (a signed result is final: clear it from the ledger first).' });
+    }
+    // Jess talking to Strict Dad. The chat only answers: it has no way to reach the reviewer, the
+    // ledger, the signing key or a GitHub write. Same-origin on top of the gates above, because
+    // each question uses Jess's Claude plan: only the page itself may ask one.
+    if (chat && (route === 'chat/send' || route === 'chat/clear')) {
+      if (req.headers['sec-fetch-site'] !== 'same-origin') return send(res, 403, { error: 'The chat only works from the Strict Dad page on this PC.' });
+      const b = await readJson(req);
+      const r = route === 'chat/send' ? chat.send({ text: b?.text, about: b?.about }) : chat.clear();
+      return send(res, r.ok ? 202 : r.status, r.ok ? { ok: true } : { error: r.error });
     }
     // Jess, on this PC: "Review next" moves ONE queued PR to the front of the queue (js-spec-idm#83).
     // Order only: it never skips a running review, never starts more than `concurrency` and never
@@ -428,7 +440,18 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     return { ...(c.error ? { error: c.error } : { version: c.version }), signingKey: Boolean(key), reviewers: reviewersInfo(config, x) };
   };
   const remote = demo ? REMOTE_OFF : loadRemote();
-  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus });
+  // Read-only parts only: what the page shows, a GitHub GET and the CLI. Nothing here can review or sign.
+  const chat = createChat({
+    config, log, file: demo ? null : path.join(ROOT, 'data', 'chat.json'),
+    deps: {
+      snapshot: () => reviewer.snapshot(),
+      gh: () => { const gh = auth.gh(); return gh ? { get: (p) => gh.get(p) } : null; },
+      findClaude: demo ? () => ({ path: 'demo', version: 'demo' }) : () => findClaude({ override: config.claudePath }),
+      runClaude: demo ? demoRunChat : (opts) => runClaude(opts),
+      redact: (text) => redact(text, [...auth.secrets(), key?.toString('hex'), forgeToken].filter(Boolean)),
+    },
+  });
+  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus, chat });
   const PORT = port ?? (demo ? DEMO_PORT_DEFAULT : PORT_DEFAULT);
   await new Promise((resolve, reject) => {
     server.once('error', (err) => reject(err.code === 'EADDRINUSE' ? new Error(`Port ${PORT} is busy - Strict Dad is probably already running: http://127.0.0.1:${PORT}`) : err));
