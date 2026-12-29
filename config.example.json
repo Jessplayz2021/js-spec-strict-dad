@@ -22,6 +22,7 @@
   },
   "builderLogins": { "jsspec-agent": "claude" },
   "codexDailyCap": 20,
+  "chatDailyCap": 40,
   "codexPath": "",
   "codexHome": "",
   "agentLogins": [],

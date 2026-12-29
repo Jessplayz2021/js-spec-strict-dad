@@ -10,6 +10,8 @@
 </head>
 <body>
   <main class="wrap">
+    <div class="page">
+    <div class="main-col">
     <header class="top">
       <div>
         <p class="kicker">JS SPEC // STRICT DAD</p>
@@ -17,6 +19,7 @@
         <p id="sub" class="muted">Loading…</p>
       </div>
       <div class="actions">
+        <a id="to-chat" class="btn" href="#chat">Talk to him</a>
         <button id="poll" type="button">Check GitHub now</button>
         <button id="pause" type="button">Pause</button>
       </div>
@@ -51,6 +54,29 @@
     </section>
 
     <p id="poll-line" class="faint small"></p>
+    </div>
+
+    <section id="chat" class="chat" aria-labelledby="chat-h">
+      <header class="chat-top">
+        <div>
+          <h2 id="chat-h">Talk to Strict Dad</h2>
+          <p class="muted small">Ask what's wrong. Nothing said here changes a verdict.</p>
+        </div>
+        <button id="chat-clear" type="button" class="small-btn" hidden>Clear chat</button>
+      </header>
+      <div id="chat-log" class="chat-log" role="log" aria-label="Chat with Strict Dad" tabindex="0"></div>
+      <div id="chat-ideas" class="chat-ideas"></div>
+      <form id="chat-form" class="chat-form">
+        <p id="chat-about" class="chat-about" hidden><span id="chat-about-text"></span><button id="chat-about-off" type="button" aria-label="Stop asking about this PR">×</button></p>
+        <div class="chat-row">
+          <label class="sr-only" for="chat-text">Your message</label>
+          <textarea id="chat-text" rows="1" maxlength="2000" placeholder="Go on, ask him"></textarea>
+          <button id="chat-send" type="submit" class="primary">Send</button>
+        </div>
+        <p id="chat-note" class="small chat-note" role="status"></p>
+      </form>
+    </section>
+    </div>
   </main>
 </body>
 </html>
