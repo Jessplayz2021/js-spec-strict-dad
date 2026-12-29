@@ -155,7 +155,25 @@ test('he is told what is merged, closed, out of date and stuck, and gets his rev
   assert.match(text, /Your review of the open PR js-spec-radar #7:[\s\S]*pin widened \(Jess decides\)/);
   assert.doesNotMatch(text, /mac=abc/);
   assert.equal(gh.gets.filter((p) => p.includes('/reviews/')).length, 1, 'no review text for finished or out of date PRs');
-  assert.doesNotMatch(await readLive(gh, state, { skip: { repo: 'js-spec-radar', number: 7 } }), /pin widened/, 'the chosen PR\'s review is not sent twice');
+  assert.doesNotMatch(await readLive(gh, state, { skip: rec('js-spec-radar', 7) }), /pin widened/, 'the chosen PR\'s review is not sent twice');
+  assert.match(await readLive(gh, state, { skip: rec('js-spec-radar', 7, { sha: NEW }) }), /pin widened/, 'asked about an older commit: the newest review is still sent');
+  assert.match(await readLive(gh, state, { skip: rec('js-spec-radar', 7, { platform: 'forge' }) }), /pin widened/, 'a Forge PR with the same number is another PR');
+});
+
+test('a long waiting list can\'t push out the results, and a new push while waiting is still seen as stuck', async () => {
+  const old = Array.from({ length: 40 }, (_, i) => ({ key: `jessplayz2021/js-spec-hub|${i + 100}|${SHA}|main`, reason: 'x' }));
+  const gh = fakeGh({
+    [`${R}/js-spec-radar/pulls/7`]: { state: 'closed', merged: true, head: { sha: SHA } },
+    [`${R}/js-spec-launch/pulls/1`]: OPEN(NEW),
+    [`${R}/js-spec-launch/actions/runs?head_sha=${NEW}&per_page=10`]: { workflow_runs: [{ status: 'queued', created_at: '2026-12-29T17:00:00Z' }] },
+    [`${R}/JSspec-portfolio/pulls/2`]: OPEN(SHA),
+  });
+  const waiting = [...old, ...[SHA, NEW, SHA].map((s) => ({ key: `jessplayz2021/js-spec-launch|1|${s}|main` })), { key: `jessplayz2021/jsspec-portfolio|2|${SHA}|main` }];
+  const text = await readLive(gh, { waiting, recent: [REC] }, { now: Date.parse('2026-12-29T18:00:00Z') });
+  assert.match(text, /js-spec-radar #7: MERGED/);
+  assert.match(text, /js-spec-launch #1: OPEN, newest commit bbbbbbb; its checks have been queued for 60 minutes/);
+  assert.match(text, /JSspec-portfolio #2: OPEN/);
+  assert.match(text, /Not looked up, so they may have moved on: js-spec-hub #127, .* and 8 more/);
 });
 
 test('the live look-up is bounded, stays in Jess\'s repos and says so when GitHub is off', async () => {
