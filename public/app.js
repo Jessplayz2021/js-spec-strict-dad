@@ -146,7 +146,7 @@ function drawIdeas() {
 }
 
 function setAbout(r) {
-  about = r ? { repo: r.repo, number: r.number, sha: r.sha, platform: platformOf(r) } : null;
+  about = r ? { repo: r.repo, number: r.number, sha: r.sha, base: r.base, platform: platformOf(r) } : null;
   $('#chat-about').hidden = !about;
   $('#chat-about-text').textContent = about ? `About ${about.repo} #${about.number} at ${short(about.sha)}` : '';
   drawIdeas();

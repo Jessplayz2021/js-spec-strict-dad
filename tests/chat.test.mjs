@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createChat, buildChatArgs, buildChatPrompt, readDetails, withoutComments, CHAT_SYSTEM_PROMPT, MAX_MESSAGE_CHARS, MAX_STORED } from '../lib/chat.mjs';
+import { createChat, buildChatArgs, buildChatPrompt, readDetails, readLive, withoutComments, CHAT_SYSTEM_PROMPT, MAX_MESSAGE_CHARS, MAX_STORED } from '../lib/chat.mjs';
 import { READ_ONLY_TOOLS, DENIED_TOOLS } from '../lib/claude.mjs';
 import { normalizeConfig } from '../lib/config.mjs';
 import { createServer, start } from '../server.mjs';
@@ -46,7 +46,7 @@ test('a question about a PR: he gets the review text and checks (GETs only), wit
   assert.equal(r.ok, true);
   assert.equal(chat.view().thinking, true);
   await r.done;
-  assert.deepEqual(gets, [`/repos/Jessplayz2021/js-spec-radar/pulls/7/reviews/55`, `/repos/Jessplayz2021/js-spec-radar/commits/${SHA}/status`]);
+  assert.deepEqual([...gets].sort(), ['/repos/Jessplayz2021/js-spec-hub/pulls/53', `/repos/Jessplayz2021/js-spec-radar/commits/${SHA}/status`, '/repos/Jessplayz2021/js-spec-radar/pulls/7', '/repos/Jessplayz2021/js-spec-radar/pulls/7/reviews/55']);
   const { prompt, cwd } = runs[0];
   assert.match(prompt, /assertion removed in tests\/a\.mjs:3/);
   assert.match(prompt, /strict-dad\/tests: success \(12 passed\)/);
@@ -127,6 +127,72 @@ test('GitHub trouble, no review and Forge still give him something true to say',
   assert.match(await readDetails(broken, { ...REC, platform: 'forge' }), /Forge/);
   assert.match(await readDetails(broken, { ...REC, url: 'https://github.com/Jessplayz2021/js-spec-hub/pull/7#pullrequestreview-55' }), /not posted a review/, 'a link to another repo is never followed');
   assert.match(await readDetails(broken, { ...REC, repo: '../evil' }), /isn't connected/);
+});
+
+const NEW = 'b'.repeat(40);
+const OPEN = (sha) => ({ state: 'open', merged: false, head: { sha } });
+const fakeGh = (map, gets = []) => ({ gets, get: async (p) => { gets.push(p); if (!(p in map)) throw new Error('404'); return { data: map[p] }; } });
+const R = '/repos/Jessplayz2021';
+
+test('he is told what is merged, closed, out of date and stuck, and gets his review of what is open and failed', async () => {
+  const rec = (repo, number, extra = {}) => ({ ...REC, repo, number, url: `https://github.com/Jessplayz2021/${repo}/pull/${number}#pullrequestreview-${number}`, ...extra });
+  const state = { ...SNAP, waiting: [{ key: `jessplayz2021/js-spec-launch|1|${SHA}|main`, reason: 'CI is still running' }], recent: [rec('js-spec-idm', 204), rec('js-spec-site', 4), rec('js-spec-hub', 9), rec('js-spec-radar', 7), rec('js-spec-tune', 3)] };
+  const gh = fakeGh({
+    [`${R}/js-spec-idm/pulls/204`]: { state: 'closed', merged: true, merged_at: '2026-12-29T17:52:38Z', head: { sha: SHA } },
+    [`${R}/js-spec-site/pulls/4`]: { state: 'closed', merged: false, head: { sha: SHA } },
+    [`${R}/js-spec-hub/pulls/9`]: OPEN(NEW),
+    [`${R}/js-spec-radar/pulls/7`]: OPEN(SHA),
+    [`${R}/js-spec-radar/pulls/7/reviews/7`]: { body: `High: pin widened (Jess decides) ${MARKER}` },
+    [`${R}/js-spec-launch/pulls/1`]: OPEN(SHA),
+    [`${R}/js-spec-launch/actions/runs?head_sha=${SHA}&per_page=10`]: { workflow_runs: [{ status: 'queued', created_at: '2026-12-28T22:00:00Z' }] },
+  });
+  const text = await readLive(gh, state, { now: Date.parse('2026-12-29T18:00:00Z') });
+  assert.match(text, /js-spec-idm #204: MERGED 2026-12-29T17:52:38Z\. Finished/);
+  assert.match(text, /js-spec-site #4: CLOSED without merging/);
+  assert.match(text, /js-spec-hub #9: OPEN, newest commit bbbbbbb; your newest result is for an older commit \(aaaaaaa\)/);
+  assert.match(text, /js-spec-launch #1: OPEN, .*queued for 20 hours and no runner has started them/);
+  assert.match(text, /js-spec-tune #3: couldn't be read just now/);
+  assert.match(text, /Your review of the open PR js-spec-radar #7:[\s\S]*pin widened \(Jess decides\)/);
+  assert.doesNotMatch(text, /mac=abc/);
+  assert.equal(gh.gets.filter((p) => p.includes('/reviews/')).length, 1, 'no review text for finished or out of date PRs');
+  assert.doesNotMatch(await readLive(gh, state, { skip: rec('js-spec-radar', 7) }), /pin widened/, 'the chosen PR\'s review is not sent twice');
+  assert.match(await readLive(gh, state, { skip: rec('js-spec-radar', 7, { sha: NEW }) }), /pin widened/, 'asked about an older commit: the newest review is still sent');
+  assert.match(await readLive(gh, state, { skip: rec('js-spec-radar', 7, { platform: 'forge' }) }), /pin widened/, 'a Forge PR with the same number is another PR');
+});
+
+test('a long waiting list can\'t push out the results, and a new push while waiting is still seen as stuck', async () => {
+  const old = Array.from({ length: 40 }, (_, i) => ({ key: `jessplayz2021/js-spec-hub|${i + 100}|${SHA}|main`, reason: 'x' }));
+  const gh = fakeGh({
+    [`${R}/js-spec-radar/pulls/7`]: { state: 'closed', merged: true, head: { sha: SHA } },
+    [`${R}/js-spec-launch/pulls/1`]: OPEN(NEW),
+    [`${R}/js-spec-launch/actions/runs?head_sha=${NEW}&per_page=10`]: { workflow_runs: [{ status: 'queued', created_at: '2026-12-29T17:00:00Z' }] },
+    [`${R}/JSspec-portfolio/pulls/2`]: OPEN(SHA),
+  });
+  const waiting = [...old, ...[SHA, NEW, SHA].map((s) => ({ key: `jessplayz2021/js-spec-launch|1|${s}|main` })), { key: `jessplayz2021/jsspec-portfolio|2|${SHA}|main` }];
+  const text = await readLive(gh, { waiting, recent: [REC] }, { now: Date.parse('2026-12-29T18:00:00Z') });
+  assert.match(text, /js-spec-radar #7: MERGED/);
+  assert.match(text, /js-spec-launch #1: OPEN, newest commit bbbbbbb; its checks have been queued for 60 minutes/);
+  assert.match(text, /JSspec-portfolio #2: OPEN/);
+  assert.match(text, /Not looked up, so they may have moved on: js-spec-hub #127, .* and 8 more/);
+});
+
+test('the live look-up is bounded, stays in Jess\'s repos and says so when GitHub is off', async () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ key: `Jessplayz2021/js-spec-hub|${i + 1}|${SHA}|main`, reason: 'x' }));
+  const gh = fakeGh({});
+  await readLive(gh, { waiting: [{ key: `evil/js-spec-hub|999|${SHA}|main` }, { key: 'junk' }, { key: `Jessplayz2021/../x|1|${SHA}|main` }, ...many], recent: [{ ...REC, platform: 'forge' }] });
+  assert.equal(gh.gets.length, 15);
+  assert.ok(gh.gets.every((p) => /^\/repos\/Jessplayz2021\/js-spec-hub\/pulls\/\d+$/.test(p) && !p.endsWith('/999')));
+  assert.match(await readLive(null, SNAP), /isn't connected/);
+  assert.equal(await readLive(gh, { recent: [], waiting: [] }), '');
+});
+
+test('mentioning "<!--" doesn\'t cut his answer off, and the base branch picks the right result', async () => {
+  const other = { ...REC, base: 'dev', reason: 'DEV RESULT' };
+  const { chat, runs } = setup({ snap: { ...SNAP, recent: [REC, other] }, run: async () => says('An open <!-- hides the rest. Close it.') });
+  await chat.send({ text: 'why', about: { ...ABOUT, base: 'dev' } }).done;
+  assert.equal(chat.view().messages[1].text, 'An open <!-- hides the rest. Close it.');
+  assert.match(runs[0].prompt, /asking about js-spec-radar #7\..*DEV RESULT/);
+  assert.equal(chat.send({ text: 'why', about: { ...ABOUT, base: 'nope' } }).status, 404);
 });
 
 test('markers and secrets are taken out of what he says, and secrets out of what Jess says before it is saved', async (t) => {
