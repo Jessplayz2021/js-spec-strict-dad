@@ -301,3 +301,21 @@ test('#85 the page shows the banner with textContent only, in a role=status line
   assert.match(js, /\$\('#gh-banner'\)\.textContent = banner/);
   assert.doesNotMatch(js, /\.innerHTML\s*=/);
 });
+
+test('emergency stop (js-spec-idm#4): the page can be read and says so, and nothing it asks is done', async (t) => {
+  let stop = { since: null };
+  const { port, calls } = await serve(t, { stopped: () => stop });
+  const headers = { 'x-strict-dad': '1', 'sec-fetch-site': 'same-origin' };
+  for (const route of ['poll', 'pause', 'resume', 'auth/retry', 'verify', 'retry', 'chat/send', 'chat/clear', 'queue/next', 'ledger/token', 'ledger/clear']) {
+    const r = await request(port, `/api/${route}`, { method: 'POST', headers, body: {} });
+    assert.equal(r.status, 503, route);
+    assert.equal(r.json.reason, 'js-spec-stopped', route);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await request(port, '/health')).status, 200);
+  assert.equal((await request(port, '/api/summary')).json.headline, 'Stopped');
+  assert.match((await request(port, '/api/state')).json.github.banner, /JS Spec is stopped/);
+  stop = null;
+  assert.equal((await request(port, '/api/poll', { method: 'POST', headers })).status, 202);
+  assert.deepEqual(calls, ['poll']);
+});

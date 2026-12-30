@@ -257,6 +257,10 @@ Anything uncertain means **no**. Each case has its own test.
 
 **`/api/verify` says `valid: false`** for anything it can't confirm. **Absence is never success.**
 
+### The emergency stop
+
+While `~/.jsspec/emergency/STOPPED.json` exists (js-spec-idm#4), Strict Dad picks up no reviews, starts no AI, signs nothing and posts nothing, and its page can only be looked at. If the file can't be read, that counts as stopped. A review the stop interrupts is done again after the restart. A review that was already signed is posted after the restart.
+
 ### GitHub Actions outages
 
 On 2 December 2026 GitHub Actions had a major outage, no Strict Dad run started, and after `missingCiMinutes` Strict Dad signed final fails ("no Strict Dad workflow run for this commit") on PRs that were fine. Each one needed a fresh push. So now (js-spec-idm#85), while GitHub itself says **Actions** is down, a PR without a run keeps waiting instead:
