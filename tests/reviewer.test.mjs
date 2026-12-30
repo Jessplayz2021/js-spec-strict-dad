@@ -146,7 +146,7 @@ const codexVerdict = (verdict) => async ({ prompt }) => {
 /** The fake checkout folder: an absolute path on every OS (a C:/ path is not absolute on Linux). */
 const FAKE_CHECKOUT = path.join(os.tmpdir(), 'strict-dad-fake-checkout');
 
-function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null, githubStatus = undefined, codexRun = null, findCodex = () => ({ path: 'C:/fake/codex.exe', version: '9.9.9' }), emptyWorkDir = undefined } = {}) {
+function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, key = KEY, findClaude = () => ({ path: 'C:/fake/claude.exe', version: '9.9.9' }), state = new StateStore(null), ledger = new Ledger(null), logLines = [], now = () => NOON, trustedShas = () => new Set([WF]), patchId = undefined, checkout = null, githubStatus = undefined, codexRun = null, findCodex = () => ({ path: 'C:/fake/codex.exe', version: '9.9.9' }), emptyWorkDir = undefined, stopped = undefined } = {}) {
   const cfg = normalizeConfig(config);
   const runs = [];
   const codexRuns = [];
@@ -156,7 +156,7 @@ function setup(t, { w = world(), run: runImpl = verdictRun(PASS), config = {}, k
   const reviewer = createReviewer({
     config: cfg, state, ledger, log, now,
     deps: {
-      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}), ...(githubStatus ? { githubStatus } : {}), ...(emptyWorkDir ? { emptyWorkDir } : {}),
+      gh: () => w.gh, login: () => ME, token: () => FAKE_TOKEN, key: () => key, findClaude, trustedShas, jwks: () => demoJwks, ...(patchId ? { patchId } : {}), ...(githubStatus ? { githubStatus } : {}), ...(emptyWorkDir ? { emptyWorkDir } : {}), ...(stopped ? { stopped } : {}),
       runClaude: async (opts) => { runs.push(opts); return runImpl(opts); },
       findCodex,
       runCodex: async (opts) => { codexRuns.push(opts); return (codexRun ?? codexVerdict(PASS))(opts); },
@@ -1919,4 +1919,27 @@ test('#134 re-signing: a v5 entry keeps its counts and forced; it is never re-si
   const v4 = signed(r4);
   assert.equal(v4.ok, true, v4.reason);
   assert.deepEqual([v4.version, v4.wf, v4.reviewers, v4.counts], [4, M2, 'claude:pass,codex:pass', undefined]);
+});
+
+test('emergency stop (js-spec-idm#4): nothing is looked for or started, and it carries on after the restart', async (t) => {
+  let stop = { since: null };
+  const ctx = setup(t, { stopped: () => stop });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 0);
+  assert.equal(ctx.w.written.reviews.length, 0);
+  assert.equal(ctx.reviewer.snapshot().lastPoll, null, 'it did not even look');
+  assert.equal(ctx.reviewer.snapshot().stopped, true);
+  stop = null;
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  assert.equal(ctx.w.written.reviews.length, 1);
+});
+
+test('emergency stop during a review: nothing is signed or recorded, and it is reviewed again after the restart', async (t) => {
+  let stop = null;
+  const ctx = setup(t, { stopped: () => stop, run: async (o) => { stop = { since: null }; return verdictRun(PASS)(o); } });
+  await once(ctx);
+  assert.equal(ctx.runs.length, 1);
+  assert.equal(ctx.ledger.has(K()), false, 'no signed result');
+  assert.equal(ctx.w.written.reviews.length, 0);
 });

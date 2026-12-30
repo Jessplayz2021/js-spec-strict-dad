@@ -30,6 +30,7 @@ import { createForge, readForgeToken } from './lib/forge.mjs';
 import { createChat } from './lib/chat.mjs';
 import { createGitHubStatusReader, actionsDown, showBanner } from './lib/ghstatus.mjs';
 import crypto from 'node:crypto';
+import { isStopped, readStop, refuseWhileStopped, stopFile, STOPPED_MESSAGE, STOPPED_REASON } from './lib/stopped.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 export const APP = 'js-spec-strict-dad';
@@ -166,7 +167,7 @@ export function githubBanner(status, outageWaitHours) {
 // ghUser: the one account Strict Dad acts as and posts its statuses as (config "ghUser"; IDM checks
 // who posted strict-dad/ai-review). The token is read for that account only (`gh auth token
 // --user`), and a token GitHub says belongs to anyone else is refused, token and all.
-export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => readGhToken({ user }), fetchImpl = globalThis.fetch, makeClient = (token) => createGitHub({ token, fetchImpl }) } = {}) {
+export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => readGhToken({ user }), fetchImpl = globalThis.fetch, stopped = null, makeClient = (token) => createGitHub({ token, fetchImpl, stopped }) } = {}) {
   let gh = null;
   let login = null;
   let token = null;
@@ -206,7 +207,7 @@ export function createAuth({ ghUser = DEFAULT_GH_USER, readToken = (user) => rea
 
 export const CLEAR_TOKEN_MS = 120_000;
 
-export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false, githubStatus = null, chat = null }) {
+export function createServer({ auth, reviewer, config, ledger = null, claudeInfo = () => ({}), signingKey = () => null, guardHost = true, remote = REMOTE_OFF, log = makeLogger(), demo = false, githubStatus = null, chat = null, stopped = null }) {
   const clearTokens = new Map(); // one-time ledger-clear tokens: token -> { key, exp }
   const server = http.createServer(async (req, res) => {
     try {
@@ -245,7 +246,8 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
   async function githubView() {
     let status = null;
     if (typeof githubStatus === 'function') { try { status = await githubStatus(); } catch { status = null; } }
-    return { banner: githubBanner(status, config.outageWaitHours) };
+    // The emergency stop comes first: it's why nothing is happening.
+    return { banner: isStopped(stopped) ? STOPPED_MESSAGE : githubBanner(status, config.outageWaitHours) };
   }
 
   async function api(req, res, url, gate) {
@@ -257,7 +259,7 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
       if (a.state !== 'ok') return send(res, 200, { app: APP, connected: false });
       const c = reviewer.counts();
       const snap = reviewer.snapshot();
-      const headline = snap.paused ? 'Paused' : snap.capped ? 'Daily cap reached' : c.queued ? `${c.queued} to review` : 'All caught up';
+      const headline = isStopped(stopped) ? 'Stopped' : snap.paused ? 'Paused' : snap.capped ? 'Daily cap reached' : c.queued ? `${c.queued} to review` : 'All caught up';
       return send(res, 200, {
         app: APP, connected: true, headline,
         items: [
@@ -275,6 +277,8 @@ export function createServer({ auth, reviewer, config, ledger = null, claudeInfo
     // The chat (lib/chat.mjs): readable wherever the page is, writable only on this PC (below).
     if (route === 'chat' && method === 'GET') return chat ? send(res, 200, { ...chat.view(), canSend: !gate.remote }) : send(res, 404, { error: 'Not found.' });
     if (method !== 'POST') return send(res, 404, { error: 'Not found.' });
+    // The emergency stop (js-spec-idm#4, R3): the page can still be read, and nothing else works.
+    if (isStopped(stopped)) return send(res, 503, { error: STOPPED_MESSAGE, reason: STOPPED_REASON });
     // Actions: this PC only (not the phone), and only from our own page (custom header, which a
     // browser won't send cross-site without a preflight we never approve).
     if (req.headers['x-strict-dad'] !== '1') return send(res, 403, { error: 'Missing app header.' });
@@ -361,6 +365,8 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   let config;
   let key = null;
   let ledger;
+  // The emergency stop's marker, read afresh each time. Its place is fixed; the demo has none.
+  const stopped = demo ? null : () => readStop(stopFile());
   let githubStatus = null; // the hub's GitHub status light; none in the demo (always unknown)
   // Forge (F5-b): the jsspec-strict-dad account's client and token, only when Jess set Forge up.
   let forgeClient = null;
@@ -393,7 +399,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
     // GitHub's OIDC signing keys, for the pipeline attestations (fetched on first use, cached by kid).
     const jwks = createJwksCache();
     // Only config.ghUser's token (gh auth token --user): Strict Dad posts its statuses as that account.
-    auth = createAuth({ ghUser: config.ghUser });
+    auth = createAuth({ ghUser: config.ghUser, stopped });
     await auth.connect();
     // The hub's GitHub status light (js-spec-idm#85): 127.0.0.1 only, no credentials, cached 60 s.
     const gs = createGitHubStatusReader();
@@ -404,7 +410,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
       if (t.error) forgeProblem = t.error;
       else {
         forgeToken = t.token;
-        try { forgeClient = createForge({ baseUrl: config.forge.url, token: t.token }); } catch (err) { forgeProblem = err.message; }
+        try { forgeClient = createForge({ baseUrl: config.forge.url, token: t.token, stopped }); } catch (err) { forgeProblem = err.message; }
       }
       if (forgeProblem) log.warn(`  Forge: ${forgeProblem} Forge PRs aren't reviewed until that is fixed.`);
     }
@@ -415,7 +421,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
         trustedShas: () => readTrustedShas(config.trustedPipelineFile || trustedPipelinePath()),
         jwks: () => jwks,
         findClaude: () => findClaude({ override: config.claudePath }),
-        runClaude: (opts) => runClaude(opts),
+        runClaude: async (opts) => { refuseWhileStopped(stopped); return runClaude(opts); },
         // Codex (js-spec-idm#102): the CLI and the reviewer's own CODEX_HOME must both be right.
         findCodex: () => {
           const c = findCodex({ override: config.codexPath });
@@ -423,9 +429,10 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
           const h = checkCodexHome(config.codexHome);
           return h.error ? h : c;
         },
-        runCodex: (opts) => runCodex({ ...opts, env: codexEnv(process.env, { codexHome: config.codexHome }) }),
+        runCodex: async (opts) => { refuseWhileStopped(stopped); return runCodex({ ...opts, env: codexEnv(process.env, { codexHome: config.codexHome }) }); },
         checkout: (opts) => checkoutCommit(opts),
         fileExists: defaultFileExists,
+        stopped,
         githubStatus,
         forge: () => forgeClient,
         forgeToken: () => forgeToken,
@@ -447,11 +454,11 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
       snapshot: () => reviewer.snapshot(),
       gh: () => { const gh = auth.gh(); return gh ? { get: (p) => gh.get(p) } : null; },
       findClaude: demo ? () => ({ path: 'demo', version: 'demo' }) : () => findClaude({ override: config.claudePath }),
-      runClaude: demo ? demoRunChat : (opts) => runClaude(opts),
+      runClaude: demo ? demoRunChat : async (opts) => { refuseWhileStopped(stopped); return runClaude(opts); },
       redact: (text) => redact(text, [...auth.secrets(), key?.toString('hex'), forgeToken].filter(Boolean)),
     },
   });
-  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus, chat });
+  const server = createServer({ auth, reviewer, config, ledger, claudeInfo, signingKey: () => key, guardHost: true, remote, log, demo, githubStatus, chat, stopped });
   const PORT = port ?? (demo ? DEMO_PORT_DEFAULT : PORT_DEFAULT);
   await new Promise((resolve, reject) => {
     server.once('error', (err) => reject(err.code === 'EADDRINUSE' ? new Error(`Port ${PORT} is busy - Strict Dad is probably already running: http://127.0.0.1:${PORT}`) : err));
@@ -459,6 +466,7 @@ export async function start({ demo = false, port, host = '127.0.0.1', open = fal
   });
   reviewer.start();
   const a = auth.status();
+  if (isStopped(stopped)) log.warn(`  STOPPED: ${STOPPED_MESSAGE}`);
   log.info(`\n  JS SPEC // STRICT DAD${demo ? ' (demo)' : ''}`);
   log.info(`  Status page: http://127.0.0.1:${PORT}`);
   log.info(`  GitHub:      ${a.state === 'ok' ? `signed in as ${a.login}` : a.message}`);
