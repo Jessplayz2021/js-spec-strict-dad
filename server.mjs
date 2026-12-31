@@ -43,7 +43,12 @@ const STATIC = {
   '/index.html': ['public/index.html', 'text/html; charset=utf-8'],
   '/app.css': ['public/app.css', 'text/css; charset=utf-8'],
   '/app.js': ['public/app.js', 'text/javascript; charset=utf-8'],
+  '/marks.js': ['public/marks.js', 'text/javascript; charset=utf-8'],
+  '/theme.js': ['public/theme.js', 'text/javascript; charset=utf-8'],
   '/favicon.svg': ['public/favicon.svg', 'image/svg+xml'],
+  '/fonts/cabin.woff2': ['public/fonts/cabin.woff2', 'font/woff2'],
+  '/fonts/nanum-pen-script.woff2': ['public/fonts/nanum-pen-script.woff2', 'font/woff2'],
+  '/fonts/big-shoulders-display.woff2': ['public/fonts/big-shoulders-display.woff2', 'font/woff2'],
 };
 
 const SECURITY_HEADERS = {

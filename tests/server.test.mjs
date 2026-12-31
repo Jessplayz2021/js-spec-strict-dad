@@ -302,6 +302,20 @@ test('#85 the page shows the banner with textContent only, in a role=status line
   assert.doesNotMatch(js, /\.innerHTML\s*=/);
 });
 
+test('#230 every file the page asks for is served, as what it is, and nothing else in public/', async (t) => {
+  const { port } = await serve(t);
+  const page = (f) => fsp.readFile(new URL(`../public/${f}`, import.meta.url), 'utf8');
+  const wanted = [...`${await page('index.html')} ${await page('app.css')}`.matchAll(/(?:src|href)="(\/[^"]+)"|url\("([^"]+)"\)/g)].map((m) => m[1] ?? m[2]);
+  assert.equal(wanted.length, 7);
+  const type = { js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml', woff2: 'font/woff2' };
+  for (const url of [...wanted, '/marks.js']) {
+    const r = await request(port, url);
+    assert.equal(r.status, 200, url);
+    assert.equal(r.headers['content-type'], type[url.split('.').pop()], url);
+  }
+  for (const url of ['/fonts/', '/fonts/LICENCE.txt', '/fonts/../../server.mjs', '/public/app.js']) assert.equal((await request(port, url)).status, 404, url);
+});
+
 test('emergency stop (js-spec-idm#4): the page can be read and says so, and nothing it asks is done', async (t) => {
   let stop = { since: null };
   const { port, calls } = await serve(t, { stopped: () => stop });
