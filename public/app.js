@@ -1,7 +1,7 @@
 // JS SPEC // STRICT DAD - status page. No framework, no innerHTML: every bit of text from the
 // server goes in with textContent. How a result is marked: marks.js. Light and dark: theme.js.
 
-import { markFor, penned } from './marks.js';
+import { markFor, penned, withoutOldWaits } from './marks.js';
 
 const $ = (sel) => document.querySelector(sel);
 const el = (tag, props = {}, ...kids) => {
@@ -17,7 +17,7 @@ const el = (tag, props = {}, ...kids) => {
 const ago = (t) => {
   if (!t) return '-';
   const s = Math.round((Date.now() - t) / 1000);
-  if (s < 60) return `${s}s ago`;
+  if (s < 60) return 'just now'; // no seconds: a list is only redrawn when its words change
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   return new Date(t).toLocaleDateString();
@@ -68,6 +68,11 @@ function draw(sel, key, make) {
   $(sel).replaceChildren(...make());
 }
 
+/** Does what a button asked, then draws its list again whatever happened, so the button never stays greyed out. */
+async function thenRedraw(sel, work) {
+  try { await work(); } catch { /* he isn't answering: refresh() says so at the top */ } finally { drawn.delete(sel); if (last) render(last); refresh(); }
+}
+
 const SHOWN = 8; // verdicts, until "Show older" is pressed
 let showAll = false;
 let last = null;
@@ -102,7 +107,7 @@ function render(s) {
     const rows = s.queue.map((q, i) => {
       // "Review next": order only (the server keeps the concurrency limit and the caps). PC only.
       const next = i > 0 ? el('button', { type: 'button', class: 'act', text: 'Review next', 'aria-label': `Review ${q.repo} #${q.number} next` }) : '';
-      if (next) next.addEventListener('click', async () => { next.disabled = true; await post('/api/queue/next', { repo: q.repo, number: q.number, head: q.sha, base: q.base, platform: platformOf(q) }); drawn.delete('#queue'); refresh(); });
+      if (next) next.addEventListener('click', async () => { next.disabled = true; await thenRedraw('#queue', () => post('/api/queue/next', { repo: q.repo, number: q.number, head: q.sha, base: q.base, platform: platformOf(q) })); });
       return el('li', {}, el('div', {}, prLink(q.repo, q.number, platformOf(q)), el('p', { class: 'soft', text: [q.title, short(q.sha), q.agent ? 'agent PR' : ''].filter(Boolean).join(', ') })), next);
     });
     for (const w of waiting) {
@@ -112,10 +117,11 @@ function render(s) {
     return rows.length ? rows : [el('li', { class: 'soft', text: 'Nothing.' })];
   });
 
-  const shownRows = showAll ? s.recent : s.recent.slice(0, SHOWN);
+  const rows = withoutOldWaits(s.recent);
+  const shownRows = showAll ? rows : rows.slice(0, SHOWN);
   const times = shownRows.map((r) => ago(r.at));
-  draw('#recent', [shownRows, s.recent.length, times, chatReady, forgeUrl], () => (shownRows.length ? shownRows.map((r, i) => verdictRow(s.recent, r, i, times[i])) : [el('li', { class: 'mark soft', text: 'No reviews yet.' })]));
-  const more = s.recent.length - SHOWN;
+  draw('#recent', [shownRows, rows.length, times, chatReady, forgeUrl], () => (shownRows.length ? shownRows.map((r, i) => verdictRow(rows, r, i, times[i])) : [el('li', { class: 'mark soft', text: 'No reviews yet.' })]));
+  const more = rows.length - SHOWN;
   $('#older').hidden = more <= 0;
   $('#older').textContent = showAll ? 'Show fewer' : `Show ${more} older`;
 
@@ -137,7 +143,7 @@ function verdictRow(recent, r, i, when) {
   const link = r.url ? el('a', { class: 'act', href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Review', 'aria-label': `Read the review of ${name}` }) : '';
   // Retry only makes sense after an error: a signed pass or fail is final (the server refuses).
   const retry = r.state === 'error' ? el('button', { type: 'button', class: 'act', text: 'Retry', 'aria-label': `Retry ${name}` }) : '';
-  if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base, platform: platformOf(r) }); drawn.delete('#recent'); refresh(); });
+  if (retry) retry.addEventListener('click', async () => { retry.disabled = true; await thenRedraw('#recent', () => post('/api/retry', { repo: r.repo, number: r.number, head: r.sha, base: r.base, platform: platformOf(r) })); });
   // Clearing a signed result (so the commit is reviewed again) needs a one-time token from the server.
   const clear = r.verdict && r.base ? el('button', { type: 'button', class: 'act', text: 'Clear', 'aria-label': `Clear the result for ${name}` }) : '';
   if (clear) {
@@ -145,10 +151,10 @@ function verdictRow(recent, r, i, when) {
       if (!window.confirm(`Forget Strict Dad's signed ${r.state} for ${name} at ${short(r.sha)} and review it again? This is logged.`)) return;
       clear.disabled = true;
       const ids = { repo: r.repo, pr: r.number, head: r.sha, base: r.base, platform: platformOf(r) };
-      const t = await fetch('/api/ledger/token', { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(ids) });
-      if (t.ok) await post('/api/ledger/clear', { ...ids, token: (await t.json()).token });
-      drawn.delete('#recent');
-      refresh();
+      await thenRedraw('#recent', async () => {
+        const t = await fetch('/api/ledger/token', { method: 'POST', headers: { 'X-Strict-Dad': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(ids) });
+        if (t.ok) await post('/api/ledger/clear', { ...ids, token: (await t.json()).token });
+      });
     });
   }
   const ask = chatReady && r.sha ? el('button', { type: 'button', class: 'act', text: 'Ask', 'aria-label': `Ask Strict Dad about ${name}` }) : '';

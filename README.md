@@ -277,9 +277,9 @@ On 2 December 2026 GitHub Actions had a major outage, no Strict Dad run started,
 
 - **The look** (js-spec-idm#230): a white page, one margin line and a red pen.
   - **His marks:** a tick is passed, a cross is failed, and a dash is nothing marked (an error, a skip or still waiting). A question mark, **"Your call"**, is a review the AI passed that changes its own checks, so it needs Jess's sign-off in IDM. GitHub still shows that one as a failure. A word next to each mark says the same.
-  - **SEE ME** is only on a failure that still stands. Once something newer is marked for that PR, it's a plain "Failed".
+  - **SEE ME** is only on a failure that still stands. Once something newer is marked for that PR, it's a plain "Failed". An error, a skip or a wait isn't a mark, so the stamp stays.
   - **Light and dark:** it follows the computer until you press "Dark mode" or "Light mode", then that browser remembers. That pick is the only thing the page saves.
-  - The newest 8 results show first; "Show older" has the rest. The typefaces are in `public/fonts` with their licence, so nothing is loaded from another site.
+  - A PR that's waiting is listed once, however many times it was checked. The newest 8 results show first; "Show older" has the rest. The typefaces are in `public/fonts` with their licence, so nothing is loaded from another site.
 
 - **This PC only:** every request whose socket isn't loopback (`127.0.0.1`, `::1`) is refused before anything else, whatever its `Host` header says.
 
