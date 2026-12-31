@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { isLatest, markFor, needsJess, penned } from '../public/marks.js';
+import { isLatest, markFor, needsJess, penned, withoutOldWaits } from '../public/marks.js';
 
 const read = (f) => fs.readFileSync(new URL(`../public/${f}`, import.meta.url), 'utf8');
 const pr = (number, state, over = {}) => ({ repo: 'js-spec-hub', number, state, ...over });
@@ -11,9 +11,17 @@ const signOff = { verdict: 'pass', ci: 'fail', cireason: 'self-change' };
 test('isLatest: the newest marked result for a PR, on its own platform', () => {
   const recent = [pr(1, 'success'), pr(2, 'failure'), pr(1, 'failure'), pr(1, 'failure', { platform: 'forge' }), pr(1, 'failure', { platform: 'github' })];
   assert.deepEqual(recent.map((_, i) => isLatest(recent, i)), [true, true, false, true, false]);
-  assert.equal(isLatest([pr(3, 'waiting'), pr(3, 'skipped'), pr(3, 'failure')], 2), true, 'nothing was marked since');
-  assert.equal(isLatest([pr(3, 'error'), pr(3, 'failure')], 1), false);
+  assert.equal(isLatest([pr(3, 'waiting'), pr(3, 'skipped'), pr(3, 'error'), pr(3, 'failure')], 3), true, 'nothing was marked since');
+  assert.equal(isLatest([pr(3, 'success'), pr(3, 'error'), pr(3, 'failure')], 2), false);
   for (const i of [-1, 5, 0.5, NaN, undefined]) assert.equal(isLatest(recent, i), false, String(i));
+});
+
+test('withoutOldWaits: a PR that waits is listed once, and nothing that was marked is ever left out', () => {
+  const recent = [pr(1, 'waiting'), pr(2, 'waiting'), pr(1, 'waiting'), pr(2, 'failure'), pr(2, 'waiting'), pr(1, 'error'), pr(1, 'waiting', { platform: 'forge' }), pr(3, 'success'), pr(3, 'waiting'), pr(1, 'skipped'), pr(3, 'failure')];
+  const kept = withoutOldWaits(recent);
+  assert.deepEqual(kept.map((r) => recent.indexOf(r)), [0, 1, 3, 5, 6, 7, 9, 10]);
+  assert.deepEqual(recent.filter((r) => !kept.includes(r)).map((r) => r.state), ['waiting', 'waiting', 'waiting']);
+  assert.deepEqual(withoutOldWaits([]), []);
 });
 
 test('markFor: only a failure that still stands gets the stamp', () => {
@@ -100,6 +108,8 @@ test('the page loads nothing from anywhere else, keeps nothing but the pick, and
   const html = read('index.html');
   for (const f of ['index.html', 'app.css']) for (const m of read(f).matchAll(/(?:src|href)="([^"]+)"|url\("([^"]+)"\)/g)) assert.match(m[1] ?? m[2], /^(?:\/[^/]|#)/, `${f}: ${m[0]}`);
   assert.ok(html.indexOf('/theme.js') < html.indexOf('/app.css'));
+  const js = read('app.js');
+  assert.equal((js.match(/\.disabled = true; await post\(/g) ?? []).length, 0, 'every list button goes through thenRedraw');
   assert.doesNotMatch(html, /<script src="\/theme\.js"[^>]*(?:async|defer|module)/);
   assert.doesNotMatch(read('app.js') + read('marks.js'), /localStorage|sessionStorage|indexedDB/);
   assert.match(css, /\[hidden\] \{ display: none !important; \}/, 'a button that\'s hidden stays hidden');
