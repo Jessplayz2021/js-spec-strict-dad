@@ -112,7 +112,7 @@ The artifact is downloaded through the API's 302 to GitHub's blob storage (`*.bl
 ### The trust anchor: trusted-pipeline.json
 
 The trusted pipeline versions come **only** from `%USERPROFILE%\.jsspec\trusted-pipeline.json` (or `trustedPipelineFile` in config), shaped `{ "shas": ["<40 hex>", ...], "revoked": ["<40 hex>", ...] }` (`revoked` is optional).
-- **Strict Dad only reads it.** Trusting a pipeline SHA is a prompt in IDM: after a `js-spec-strict-dad` PR merges, IDM asks Jess to trust the merge commit ("Trust this commit…"), and only her answer adds it. Nothing adds a SHA automatically.
+- **Strict Dad only reads it.** Trusting a pipeline SHA is a prompt in IDM: after a `js-spec-strict-dad` PR merges, IDM asks Jess to trust the merge commit ("Trust this commit…"), and only his answer adds it. Nothing adds a SHA automatically.
 - **Where it is.** `STRICT_DAD_TRUSTED_PIPELINE` or `JSSPEC_TRUSTED_PIPELINE` (IDM reads the same two), else `%USERPROFILE%\.jsspec\trusted-pipeline.json`. If both variables are set and name different files, nothing is trusted: the reviewer waits with a clear error until one is removed.
 - **Revoking.** The list only grows otherwise, so when a fix to Tests or Security lands, Jess moves the older SHAs to `revoked` (IDM mirrors the same rule). **Revoked always loses**, even if the SHA is still in `shas`. A PR whose only attested run used a revoked version waits for a re-run on a trusted one; nothing is signed meanwhile.
 - **Renaming `js-spec-strict-dad` isn't supported: rename it back.** The reviewer only accepts `Jessplayz2021/js-spec-strict-dad`. A run attested by the pipeline in any other repository waits (pending, nothing signed); it never becomes a signed CI fail.
@@ -226,7 +226,7 @@ Content-Type: application/json
 - **Versions.** v3, v4 and v5 markers are all verified, whatever `markerVersion` is. `version` says which; `reviewers` is the marker's string exactly, or `null` for v3. IDM compares `reviewers` like the other fields. A v5 answer also has `counts` (the marker's string exactly), `forced` (0 or 1) and `perReviewer` (the counts read, e.g. `{ "claude": { "critical": 0, "high": 1, "needsjess": 1 } }`, `null` for a reviewer with no readable verdict). IDM reads the counts from here, never from the ledger's `desc`. v3 and v4 answers are unchanged.
 - **Fallback.** If the reviewer is down, IDM reads the key and `data/ledger.json` read-only and applies `verifyMarker()` from `lib/marker.mjs` plus the same tuple rule.
 
-**What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what she can here**:
+**What "this PC only" does and doesn't protect.** Loki works in the cloud and can't reach a file on this PC. But **anything running as Jess on this PC, Claude Code and other local AI agents included, can do what he can here**:
 - read the signing key;
 - drive every PC-only action (the status page's Clear, Retry, Pause and Review next, `/api/verify`, IDM's page) by sending the same requests the pages send;
 - edit the files under `%USERPROFILE%\.jsspec`, including `trusted-pipeline.json`.
